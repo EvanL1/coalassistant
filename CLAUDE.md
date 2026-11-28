@@ -137,11 +137,14 @@ frontend bundle. Screens read master data through `master_loader.ts`'s `loadMast
 `localStorage` acts as a synchronous cache (`doudou_blend/src/storage.ts`) and `cloudStorage.ts` mirrors it to
 PostgreSQL through `GET/PUT /api/storage` after login.
 
-**云端同步的规则.** 线上所有登录者共用一个 Web 账号、同一行数据, 写回是整份快照、服务端没有版本号。
-所以 `cloudStorage.ts` 在本机记两样东西: "有改动没同步"的标记, 和上次确认与云端一致时的基线
-(`canonicalUserSnapshot` 的稳定序列化)。初始化时与每次写回前都先拉云端和基线比: 云端还停在基线上才把本机
-推上去; 被别人改过就不推, 由 `SyncBanner` 让用户选用云端还是用本机, 选之前不往云端写任何东西。
-拉与写之间仍有一次往返的窗口, 要彻底堵住得给服务端加版本号。管理员会话不认领也不清空本机的用户数据
+**云端同步的规则.** 线上所有登录者共用一个 Web 账号、同一行数据, 写回是整份快照。这一行带服务端版本号
+(`web_user_state.version`, 每写一次加一, 0 = 还没有这一行): `GET /api/storage` 回 `version`, `PUT` 带
+`expected_version`, 对不上 (期间别处先写了) 回 409、一个字节都不写; 不带的老前端照旧无条件覆盖, 版本号照样加一。
+`cloudStorage.ts` 在本机记三样东西: "有改动没同步"的标记, 上次确认与云端一致时的基线
+(`canonicalUserSnapshot` 的稳定序列化) 和基线对应的版本号。写回直接带版本号写; 被拒 (或本机没记版本号) 才拉一次
+云端和基线比: 云端还停在基线上就带新版本号重推; 被别人改过就不推, 由 `SyncBanner` 让用户选用云端还是用本机,
+选之前不往云端写任何东西; 「用本机」也带版本号写, 又被拒就请用户再选。两台设备同时首次登录, 后到的被拒后按冲突处理。
+管理员会话不认领也不清空本机的用户数据
 (`localAccount.ts`)。所有接口经 `http.ts` 的 `apiFetch`, 401 统一回登录页。
 
 **估价与询价精算.** 求解默认全按估价: `domain/resolvedCoal.ts` 的 `toEstimateCoal` 与 `today.rs` 都不读

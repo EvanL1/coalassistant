@@ -72,6 +72,24 @@ impl UserStorage {
     }
 }
 
+/// `PUT /api/storage` 的请求体: 整份用户状态, 加上写的一方最后看到的版本号.
+#[derive(Debug, Deserialize)]
+pub struct SaveStorage {
+    #[serde(flatten)]
+    pub storage: UserStorage,
+    /// 缺省 = 不带版本号的老前端, 无条件覆盖 (见 [`save_storage`]).
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+}
+
+/// `GET/PUT /api/storage` 的回包: 用户状态连同它的版本号.
+#[derive(Debug, Serialize)]
+pub struct VersionedStorage {
+    #[serde(flatten)]
+    pub storage: UserStorage,
+    pub version: i64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateHistory {
     pub result: Value,
@@ -269,9 +287,17 @@ pub async fn health(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 pub async fn load_storage(pool: &PgPool, username: &str) -> Result<UserStorage, sqlx::Error> {
+    Ok(load_storage_versioned(pool, username).await?.0)
+}
+
+/// 读用户状态连同版本号; 这一行还不存在时版本号是 0 (见迁移 0017).
+pub async fn load_storage_versioned(
+    pool: &PgPool,
+    username: &str,
+) -> Result<(UserStorage, i64), sqlx::Error> {
     let row = sqlx::query(
         r#"
-        SELECT coal_prefs, contract, quantity, user_coals, shovel_tons
+        SELECT coal_prefs, contract, quantity, user_coals, shovel_tons, version
         FROM web_user_state
         WHERE username = $1
         "#,
@@ -281,47 +307,88 @@ pub async fn load_storage(pool: &PgPool, username: &str) -> Result<UserStorage, 
     .await?;
 
     Ok(match row {
-        Some(row) => UserStorage {
-            initialized: true,
-            coal_prefs: row.try_get("coal_prefs")?,
-            contract: row.try_get("contract")?,
-            quantity: row.try_get("quantity")?,
-            user_coals: row.try_get("user_coals")?,
-            shovel_tons: row.try_get("shovel_tons")?,
-        },
-        None => UserStorage::default(),
+        Some(row) => (
+            UserStorage {
+                initialized: true,
+                coal_prefs: row.try_get("coal_prefs")?,
+                contract: row.try_get("contract")?,
+                quantity: row.try_get("quantity")?,
+                user_coals: row.try_get("user_coals")?,
+                shovel_tons: row.try_get("shovel_tons")?,
+            },
+            row.try_get("version")?,
+        ),
+        None => (UserStorage::default(), 0),
     })
 }
 
+/// 写用户状态, 返回写入后的版本号.
+///
+/// `expected_version` 是写的一方最后看到的版本号: `Some(0)` = 以为这一行还不存在,
+/// `Some(n)` = 以为云端还是第 n 版; 对不上 (期间别人先写了) 什么也不写, 返回 `Ok(None)`.
+/// `None` 是不带版本号的老前端: 照旧无条件覆盖 (版本号照样加一, 新前端据此发现被改过).
 pub async fn save_storage(
     pool: &PgPool,
     username: &str,
     storage: &UserStorage,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
-        INSERT INTO web_user_state (
-            username, coal_prefs, contract, quantity, user_coals, shovel_tons, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, NOW())
-        ON CONFLICT (username) DO UPDATE SET
-            coal_prefs = EXCLUDED.coal_prefs,
-            contract = EXCLUDED.contract,
-            quantity = EXCLUDED.quantity,
-            user_coals = EXCLUDED.user_coals,
-            shovel_tons = COALESCE(EXCLUDED.shovel_tons, web_user_state.shovel_tons),
-            updated_at = NOW()
-        "#,
-    )
-    .bind(username)
-    .bind(&storage.coal_prefs)
-    .bind(&storage.contract)
-    .bind(storage.quantity)
-    .bind(&storage.user_coals)
-    .bind(storage.shovel_tons)
-    .execute(pool)
-    .await?;
-    Ok(())
+    expected_version: Option<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    // 三种写法共用同一组参数 $1..$6 (与列顺序一致), 有条件的再加 $7.
+    let sql = match expected_version {
+        None => {
+            r#"
+            INSERT INTO web_user_state (
+                username, coal_prefs, contract, quantity, user_coals, shovel_tons, version, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 1, NOW())
+            ON CONFLICT (username) DO UPDATE SET
+                coal_prefs = EXCLUDED.coal_prefs,
+                contract = EXCLUDED.contract,
+                quantity = EXCLUDED.quantity,
+                user_coals = EXCLUDED.user_coals,
+                shovel_tons = COALESCE(EXCLUDED.shovel_tons, web_user_state.shovel_tons),
+                version = web_user_state.version + 1,
+                updated_at = NOW()
+            RETURNING version
+            "#
+        }
+        // 以为还没有这一行: 只插入; 已经有了 (别人先建了) 就不写.
+        Some(0) => {
+            r#"
+            INSERT INTO web_user_state (
+                username, coal_prefs, contract, quantity, user_coals, shovel_tons, version, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 1, NOW())
+            ON CONFLICT (username) DO NOTHING
+            RETURNING version
+            "#
+        }
+        Some(_) => {
+            r#"
+            UPDATE web_user_state SET
+                coal_prefs = $2,
+                contract = $3,
+                quantity = $4,
+                user_coals = $5,
+                shovel_tons = COALESCE($6, shovel_tons),
+                version = version + 1,
+                updated_at = NOW()
+            WHERE username = $1 AND version = $7
+            RETURNING version
+            "#
+        }
+    };
+    let mut query = sqlx::query_scalar::<_, i64>(sql)
+        .bind(username)
+        .bind(&storage.coal_prefs)
+        .bind(&storage.contract)
+        .bind(storage.quantity)
+        .bind(&storage.user_coals)
+        .bind(storage.shovel_tons);
+    if let Some(version) = expected_version.filter(|version| *version != 0) {
+        query = query.bind(version);
+    }
+    query.fetch_optional(pool).await
 }
 
 pub async fn create_history(
