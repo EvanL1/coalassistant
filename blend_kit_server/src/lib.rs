@@ -868,27 +868,46 @@ async fn get_storage(State(state): State<AppState>, Authed(user): Authed<Session
         Ok(pool) => pool,
         Err(response) => return *response,
     };
-    match database::load_storage(pool, &user.username).await {
-        Ok(storage) => Json(storage).into_response(),
+    match database::load_storage_versioned(pool, &user.username).await {
+        Ok((storage, version)) => {
+            Json(database::VersionedStorage { storage, version }).into_response()
+        }
         Err(error) => database_error(error),
     }
 }
 
+/// 冲突回包的原因原文; 前端只看状态码 409, 不认这句话.
+const STORAGE_CONFLICT_REASON: &str = "云端数据已被别处改过, 这次没有写入";
+
 async fn put_storage(
     State(state): State<AppState>,
     Authed(user): Authed<SessionUser>,
-    Json(mut storage): Json<database::UserStorage>,
+    Json(request): Json<database::SaveStorage>,
 ) -> Response {
+    let database::SaveStorage {
+        mut storage,
+        expected_version,
+    } = request;
     if let Err(reason) = storage.validate() {
         return bad_request(reason);
+    }
+    if expected_version.is_some_and(|version| version < 0) {
+        return bad_request("expected_version 必须是非负整数");
     }
     storage.initialized = true;
     let pool = match require_database(&state) {
         Ok(pool) => pool,
         Err(response) => return *response,
     };
-    match database::save_storage(pool, &user.username, &storage).await {
-        Ok(()) => Json(storage).into_response(),
+    match database::save_storage(pool, &user.username, &storage, expected_version).await {
+        Ok(Some(version)) => Json(database::VersionedStorage { storage, version }).into_response(),
+        // 期间别人先写了: 什么也没写. 由前端重新拉取、比对后决定重推还是让用户二选一.
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            [(header::CONTENT_TYPE, JSON_CONTENT_TYPE)],
+            Json(json!({ "ok": false, "reason": STORAGE_CONFLICT_REASON })),
+        )
+            .into_response(),
         Err(error) => database_error(error),
     }
 }

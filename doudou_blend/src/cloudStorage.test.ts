@@ -21,6 +21,7 @@ import {
 
 const KEY_SYNC_PENDING = "doudou_blend.sync_pending.v1";
 const KEY_SYNC_BASELINE = "doudou_blend.sync_baseline.v1";
+const KEY_SYNC_VERSION = "doudou_blend.sync_version.v1";
 
 /** 与服务端返回形状一致的快照; 服务端老记录不带 shovel_tons, 解析后补默认值 3. */
 function snapshotOf(over: Partial<UserStorageSnapshot>): UserStorageSnapshot {
@@ -40,12 +41,18 @@ function seedBaseline(snapshot: UserStorageSnapshot): void {
 }
 
 /**
- * 假云端: 读返回当前内容, 写成功就更新; 可以指定下一次读或写失败, 或让写悬着等放行.
- * 写回路径每笔都是"先读再写", 按调用次序排假响应太脆, 所以按方法路由.
+ * 假云端 (带版本号, 与服务端一致): 读返回当前内容与版本号; 写带的 expected_version 对不上就 409、
+ * 什么也不写, 写成功版本号加一. 可以指定下一次读或写失败, 或让写悬着等放行.
+ * 写回路径的请求次序随情况变 (被拒后要再读), 按调用次序排假响应太脆, 所以按方法路由.
+ * `puts` 只记写成功的, 被拒的计在 `rejected`.
  */
-function fakeCloud(initial: UserStorageSnapshot) {
+function fakeCloud(initial: UserStorageSnapshot, options: { initialized?: boolean } = {}) {
   let cloud = initial;
-  const puts: { body: UserStorageSnapshot; keepalive: boolean }[] = [];
+  let version = options.initialized === false ? 0 : 1;
+  const puts: { body: UserStorageSnapshot; keepalive: boolean; expected: unknown }[] = [];
+  let rejected = 0;
+  /** 发到服务端的写 (含悬着的、被拒的). */
+  let attempts = 0;
   const failures: { method: string; reason: string }[] = [];
   let gets = 0;
   let holdPut: Promise<void> | null = null;
@@ -59,25 +66,43 @@ function fakeCloud(initial: UserStorageSnapshot) {
     }
     if (method === "GET") {
       gets += 1;
-      return Response.json({ initialized: true, ...cloud });
+      return Response.json({ initialized: version > 0, ...cloud, version });
     }
-    const body = JSON.parse(init?.body as string) as UserStorageSnapshot;
-    puts.push({ body, keepalive: init?.keepalive === true });
+    const { expected_version: expected, ...body } = JSON.parse(init?.body as string) as UserStorageSnapshot & {
+      expected_version?: number;
+    };
+    attempts += 1;
     if (holdPut) await holdPut;
+    if (expected != null && expected !== version) {
+      rejected += 1;
+      return new Response(JSON.stringify({ ok: false, reason: "云端数据已被别处改过" }), { status: 409 });
+    }
+    puts.push({ body, keepalive: init?.keepalive === true, expected });
     cloud = body;
-    return Response.json({ initialized: true });
+    version += 1;
+    return Response.json({ initialized: true, ...body, version });
   });
   return {
     puts,
+    get rejected() {
+      return rejected;
+    },
+    get attempts() {
+      return attempts;
+    },
+    get version() {
+      return version;
+    },
     get gets() {
       return gets;
     },
     get content() {
       return cloud;
     },
-    /** 别的设备改了云端. */
+    /** 别的设备改了云端 (版本号随之加一). */
     changedElsewhere(next: UserStorageSnapshot) {
       cloud = next;
+      version += 1;
     },
     failNext(method: "GET" | "PUT", reason: string) {
       failures.push({ method, reason });
@@ -283,7 +308,7 @@ describe("Web PostgreSQL 状态同步", () => {
     const release = cloud.holdWrites();
 
     setShovelTons(5);
-    await vi.waitFor(() => expect(cloud.puts).toHaveLength(1));
+    await vi.waitFor(() => expect(cloud.attempts).toBe(1));
     setShovelTons(3);
     release();
 
@@ -484,15 +509,19 @@ describe("Web PostgreSQL 状态同步", () => {
 
   it("冲突选「用本机」: 覆盖云端, 基线更新", async () => {
     const { fetchMock, cleanup } = await setupConflict();
-    fetchMock.mockResolvedValueOnce(Response.json({ initialized: true }));
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ initialized: true, ...snapshotOf({}), version: 7 }))
+      .mockResolvedValueOnce(Response.json({ initialized: true, version: 8 }));
 
     await resolveSyncConflict("local");
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("PUT");
-    expect(JSON.parse(fetchMock.mock.calls[1]?.[1]?.body as string).coal_prefs).toEqual({
-      本机煤: { enabled: true },
-    });
+    // 先拉一次拿现在的版本号, 带着它覆盖.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("PUT");
+    const body = JSON.parse(fetchMock.mock.calls[2]?.[1]?.body as string);
+    expect(body.coal_prefs).toEqual({ 本机煤: { enabled: true } });
+    expect(body.expected_version).toBe(7);
+    expect(localStorage.getItem(KEY_SYNC_VERSION)).toBe("8");
     expect(getCoalPrefs()).toEqual({ 本机煤: { enabled: true } });
     expect(hasUnsyncedChanges()).toBe(false);
     expect(getSyncState().status).toBe("idle");
@@ -598,5 +627,126 @@ describe("Web PostgreSQL 状态同步", () => {
     await vi.waitFor(() => expect(cloud.puts).toHaveLength(2));
     expect(cloud.puts[1]?.keepalive).toBe(false);
     cleanup();
+  });
+  describe("服务端版本号", () => {
+    it("写回带上版本号, 不再先拉一次; 成功后版本号跟着推进", async () => {
+      const cloud = fakeCloud(snapshotOf({}));
+      const cleanup = await initializeCloudStorage();
+      expect(localStorage.getItem(KEY_SYNC_VERSION)).toBe("1");
+      const getsAfterInit = cloud.gets;
+
+      setCoalPref("甲", { enabled: true });
+      await vi.waitFor(() => expect(cloud.puts).toHaveLength(1));
+      setCoalPref("乙", { enabled: true });
+      await vi.waitFor(() => expect(cloud.puts).toHaveLength(2));
+      await vi.waitFor(() => expect(getSyncState().status).toBe("idle"));
+
+      expect(cloud.gets).toBe(getsAfterInit);
+      expect(cloud.puts.map((put) => put.expected)).toEqual([1, 2]);
+      expect(localStorage.getItem(KEY_SYNC_VERSION)).toBe("3");
+      cleanup();
+    });
+
+    it("别处恰好在这一笔写回发出前写了云端: 服务端拒收, 别人的改动不被盖掉, 进入冲突", async () => {
+      const cloud = fakeCloud(snapshotOf({}));
+      const cleanup = await initializeCloudStorage();
+      const release = cloud.holdWrites();
+
+      setCoalPref("甲", { enabled: true });
+      // 请求已经发出、还没到服务端时, 另一台设备写了.
+      await vi.waitFor(() => expect(cloud.attempts).toBe(1));
+      cloud.changedElsewhere(snapshotOf({ quantity: 8800 }));
+      release();
+
+      await vi.waitFor(() => expect(getSyncState().status).toBe("conflict"));
+      expect(cloud.rejected).toBe(1);
+      expect(cloud.puts).toHaveLength(0);
+      expect(cloud.content.quantity).toBe(8800);
+      cleanup();
+    });
+
+    it("被拒后拉到的云端还停在基线上 (别处写的是同样的内容): 带新版本号重推", async () => {
+      const cloud = fakeCloud(snapshotOf({}));
+      const cleanup = await initializeCloudStorage();
+      cloud.changedElsewhere(snapshotOf({}));
+
+      setCoalPref("甲", { enabled: true });
+
+      await vi.waitFor(() => expect(cloud.puts).toHaveLength(1));
+      await vi.waitFor(() => expect(getSyncState().status).toBe("idle"));
+      expect(cloud.rejected).toBe(1);
+      expect(cloud.puts[0]?.expected).toBe(2);
+      expect(cloud.content.coal_prefs.甲?.enabled).toBe(true);
+      cleanup();
+    });
+
+    it("两台设备同时首次登录: 后到的被拒, 不覆盖先到的, 本机不同就交给用户二选一", async () => {
+      localStorage.setItem("doudou_blend.coal_prefs.v1", JSON.stringify({ 本机煤: { enabled: true } }));
+      const cloud = fakeCloud(snapshotOf({}), { initialized: false });
+      // 本机拉到"还没初始化"之后、推上去之前, 另一台设备先建好了这一行.
+      const release = cloud.holdWrites();
+      const init = initializeCloudStorage();
+      await vi.waitFor(() => expect(cloud.gets).toBe(1));
+      cloud.changedElsewhere(snapshotOf({ coal_prefs: { 先到的煤: { enabled: true } } }));
+      release();
+      const cleanup = await init;
+
+      expect(cloud.rejected).toBe(1);
+      expect(cloud.content.coal_prefs).toEqual({ 先到的煤: { enabled: true } });
+      expect(getSyncState().status).toBe("conflict");
+      expect(getCoalPrefs()).toEqual({ 本机煤: { enabled: true } });
+      cleanup();
+    });
+
+    it("两台设备同时首次登录、内容一样: 被拒后发现已一致, 不报冲突", async () => {
+      const cloud = fakeCloud(snapshotOf({}), { initialized: false });
+      const release = cloud.holdWrites();
+      const init = initializeCloudStorage();
+      await vi.waitFor(() => expect(cloud.gets).toBe(1));
+      cloud.changedElsewhere(getUserStorageSnapshot());
+      release();
+      const cleanup = await init;
+
+      expect(cloud.rejected).toBe(1);
+      expect(getSyncState().status).toBe("idle");
+      expect(hasUnsyncedChanges()).toBe(false);
+      expect(localStorage.getItem(KEY_SYNC_VERSION)).toBe("1");
+      cleanup();
+    });
+
+    it("本机没记版本号 (升级前的客户端): 写前先拉一次, 带拉到的版本号写", async () => {
+      const cloud = fakeCloud(snapshotOf({}));
+      const cleanup = await initializeCloudStorage();
+      localStorage.removeItem(KEY_SYNC_VERSION);
+      const getsBefore = cloud.gets;
+
+      setCoalPref("甲", { enabled: true });
+
+      await vi.waitFor(() => expect(cloud.puts).toHaveLength(1));
+      expect(cloud.gets).toBe(getsBefore + 1);
+      expect(cloud.puts[0]?.expected).toBe(1);
+      cleanup();
+    });
+
+    it("冲突选「用本机」时云端又被改了: 服务端拒收, 留在冲突并请用户再选", async () => {
+      seedBaseline(snapshotOf({ coal_prefs: { 我上次见的: { enabled: true } } }));
+      localStorage.setItem("doudou_blend.coal_prefs.v1", JSON.stringify({ 本机煤: { enabled: true } }));
+      localStorage.setItem(KEY_SYNC_PENDING, "1");
+      const cloud = fakeCloud(snapshotOf({ quantity: 4200 }));
+      const cleanup = await initializeCloudStorage();
+      expect(getSyncState().status).toBe("conflict");
+
+      const release = cloud.holdWrites();
+      const resolved = resolveSyncConflict("local");
+      await vi.waitFor(() => expect(cloud.attempts).toBe(1));
+      cloud.changedElsewhere(snapshotOf({ quantity: 9900 }));
+      release();
+      await resolved;
+
+      expect(getSyncState()).toEqual({ status: "conflict", error: "云端刚刚又被别处改过, 请再选一次" });
+      expect(cloud.content.quantity).toBe(9900);
+      expect(hasUnsyncedChanges()).toBe(true);
+      cleanup();
+    });
   });
 });

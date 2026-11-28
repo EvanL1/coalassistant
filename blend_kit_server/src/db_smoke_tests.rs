@@ -128,6 +128,99 @@ async fn test_user_state_round_trips() {
     db.drop().await;
 }
 
+/// 用户状态的版本号: 每次写入加一; 带着旧版本号的写回被拒 (409) 且一个字节都不写;
+/// 两处同时首次写入只有一处成功; 不带版本号的老前端照旧无条件覆盖.
+#[tokio::test]
+#[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]
+async fn test_user_state_rejects_stale_writes() {
+    let db = TestDb::migrated("smoke_state_version").await;
+    let app = app_on(&db.pool);
+    let user = By::Session(USER);
+    let state = |quantity: f64, expected: Option<i64>| {
+        let mut body = json!({
+            "coal_prefs": {}, "contract": null, "quantity": quantity, "user_coals": []
+        });
+        if let Some(version) = expected {
+            body["expected_version"] = json!(version);
+        }
+        body
+    };
+
+    let (_, fresh) = call(&app, "GET", "/api/storage", user, None).await;
+    assert_eq!(fresh["version"], 0);
+
+    // 两台设备都以为云端还没初始化: 先到的建行, 后到的被拒.
+    let (status, first) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(1000.0, Some(0))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["version"], 1);
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(2000.0, Some(0))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 按看到的版本写: 成功并加一; 再拿同一个旧版本写: 被拒, 云端保持前一笔.
+    let (status, second) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(3000.0, Some(1))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["version"], 2);
+    let (status, rejected) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(4000.0, Some(1))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(rejected["reason"].is_string());
+    let (_, loaded) = call(&app, "GET", "/api/storage", user, None).await;
+    assert_eq!(loaded["quantity"], 3000.0);
+    assert_eq!(loaded["version"], 2);
+
+    // 不带版本号 (老前端): 无条件覆盖, 版本号照样加一, 新前端据此发现被改过.
+    let (status, legacy) = call(&app, "PUT", "/api/storage", user, Some(state(5000.0, None))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["version"], 3);
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(6000.0, Some(2))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/api/storage",
+        user,
+        Some(state(7000.0, Some(-1))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    db.drop().await;
+}
+
 /// 历史方案 (`web_blend_history`): 保存、计数、列出、回填实测、导入旧记录、管理端读实测、清空.
 #[tokio::test]
 #[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]

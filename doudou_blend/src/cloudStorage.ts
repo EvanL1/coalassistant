@@ -8,7 +8,7 @@ import {
   type UserStorageSnapshot,
 } from "./storage";
 import { emit, listen, USER_STORAGE_EVENTS } from "./events";
-import { apiJson, errorMessage } from "./http";
+import { ApiError, apiJson, errorMessage } from "./http";
 
 /*
  * 云端同步: 本机 localStorage 是同步缓存, 这里把它镜像到 PostgreSQL (GET/PUT /api/storage).
@@ -16,18 +16,23 @@ import { apiJson, errorMessage } from "./http";
  * "该推、该拉、还是算冲突" 的判断是下面三个纯函数 (decideInit / decidePersist / decideWrite),
  * 只看传进来的值, 不读写任何东西; 读写 localStorage、发请求、派事件都在后面的外壳里.
  *
- * 已知没覆盖的情况 (现状, 本文件没有处理; 要彻底堵住得给服务端加版本号):
- *   1. 写成功但回包丢了: 基线没推进. 之后本机再改一笔, 写前拉到的云端是上一笔自己写的内容,
- *      既不等于这一笔也不等于基线 —— 会误报冲突 (见 decideWrite).
- *   2. 两台设备同时首次登录: 两边拉到的都是"云端没初始化", 各自把本机整份推上去,
- *      后到的覆盖先到的, 没有任何提示 (见 decideInit 的 seed_cloud).
- *   3. 多标签页: 事件只在本窗口派发, 别的标签页改了数据这边的界面不会刷新;
- *      在途写回的计数 (inFlight) 也是各标签页各记各的.
- *   4. 重新初始化 (再次登录) 不取消上一轮已经排进队列的写回: 它们照样跑完,
- *      之后还会改基线、未同步标记和同步状态.
+ * 服务端版本号: 云端这一行每写一次版本号加一 (0 = 还没有这一行). 本机把它和基线一起记下,
+ * 写回时带上 (expected_version); 期间别人先写了, 服务端拒收 (409) 且一个字节都不写,
+ * 这时再拉一次云端按 decideWrite 判断. 所以"拉完再写"之间的窗口不存在了, 写回也不必每笔先拉一次.
+ * 本机没记版本号 (升级前的客户端、存不进 localStorage) 时退回先拉一次: 拉到的版本号带着写.
+ *
+ * 已知没覆盖的情况 (现状, 本文件没有处理):
+ *   1. 写成功但回包丢了: 基线没推进. 之后本机再改一笔, 被拒后拉到的云端是上一笔自己写的内容,
+ *      既不等于这一笔也不等于基线 —— 会误报冲突 (见 decideWrite). 不会盖掉别人的改动.
+ *   2. 多标签页: 事件只在本窗口派发, 别的标签页改了数据这边的界面不会刷新;
+ *      在途写回的计数 (inFlight) 也是各标签页各记各的 (基线与版本号共用 localStorage).
+ *   3. 重新初始化 (再次登录) 不取消上一轮已经排进队列的写回: 它们照样跑完,
+ *      之后还会改基线、版本号、未同步标记和同步状态.
  */
 interface RemoteUserStorage extends UserStorageSnapshot {
   initialized: boolean;
+  /** 云端版本号; null = 服务端不回 (加版本号之前部署的服务端), 写回时不带. */
+  version: number | null;
 }
 
 /**
@@ -44,6 +49,10 @@ const CONFLICT = "conflict";
  * 线上多人多设备共用一行数据, 不能看见本机有改动就整份推.
  */
 const KEY_SYNC_BASELINE = "doudou_blend.sync_baseline.v1";
+/** 基线对应的云端版本号 (服务端每写一次加一); 与基线成对写、成对删. */
+const KEY_SYNC_VERSION = "doudou_blend.sync_version.v1";
+/** 写回被服务端以"版本号对不上"拒收后, 最多再拉一次重判几轮; 还被拒就交给用户二选一. */
+const MAX_STALE_RETRIES = 2;
 /** 浏览器对 keepalive 请求体限 64KiB, 超了直接报错; 留点余量. */
 const KEEPALIVE_MAX_BYTES = 60 * 1024;
 
@@ -122,8 +131,9 @@ export type WriteAction =
   | "conflict";
 
 /**
- * 轮到一笔写回时, 先拉一次云端再决定: 页面可能开了很久, 别人已经改过云端,
- * 这时整份推上去会抹掉对方的改动. 没有服务端版本号, 拉与写之间仍有一次往返的窗口.
+ * 写回被服务端拒收 (版本号对不上, 期间云端被写过), 或本机没记版本号、写前先拉了一次:
+ * 看拉到的云端是什么再决定. 页面可能开了很久, 别人已经改过云端, 这时整份推上去会抹掉对方的改动.
+ * 「push」时带上这次拉到的版本号, 期间再有人写还会被拒.
  */
 export function decideWrite(input: {
   remote: Canon;
@@ -193,13 +203,29 @@ function getBaseline(): string | null {
   }
 }
 
-function setBaseline(canon: string): void {
+function getVersion(): number | null {
+  try {
+    const raw = localStorage.getItem(KEY_SYNC_VERSION);
+    if (raw == null) return null;
+    const version = Number(raw);
+    return Number.isSafeInteger(version) && version >= 0 ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 记下"本机与云端一致": 快照与它在云端的版本号成对写 (version null = 服务端没给, 删掉旧的). */
+function setBaseline(canon: string, version: number | null): void {
   try {
     localStorage.setItem(KEY_SYNC_BASELINE, canon);
+    if (version == null) localStorage.removeItem(KEY_SYNC_VERSION);
+    else localStorage.setItem(KEY_SYNC_VERSION, String(version));
   } catch {
-    // 存不进新基线时把旧的也删掉: 没有基线就一律按"云端被改过"处理, 不会误推.
+    // 存不进新基线时把旧的也删掉: 没有基线就一律按"云端被改过"处理, 不会误推;
+    // 没有版本号就写前先拉一次.
     try {
       localStorage.removeItem(KEY_SYNC_BASELINE);
+      localStorage.removeItem(KEY_SYNC_VERSION);
     } catch {
       // 存储整个不可用, 没有可做的
     }
@@ -224,6 +250,10 @@ function parseRemoteStorage(value: unknown): RemoteUserStorage {
   const storage = value as Partial<RemoteUserStorage>;
   if (
     typeof storage.initialized !== "boolean" ||
+    (storage.version != null &&
+      (typeof storage.version !== "number" ||
+        !Number.isSafeInteger(storage.version) ||
+        storage.version < 0)) ||
     storage.coal_prefs == null ||
     typeof storage.coal_prefs !== "object" ||
     Array.isArray(storage.coal_prefs) ||
@@ -243,6 +273,7 @@ function parseRemoteStorage(value: unknown): RemoteUserStorage {
   return {
     ...storage,
     shovel_tons: storage.shovel_tons ?? DEFAULT_SHOVEL_TONS,
+    version: storage.version ?? null,
   } as RemoteUserStorage;
 }
 
@@ -250,15 +281,64 @@ function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-async function saveRemoteStorage(snapshot: UserStorageSnapshot): Promise<void> {
-  const body = JSON.stringify(snapshot);
-  await apiJson("/api/storage", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body,
-    // keepalive 让关页面前的最后一次写回也能发出去, 但请求体超限时浏览器直接拒发.
-    keepalive: byteLength(body) <= KEEPALIVE_MAX_BYTES,
-  });
+/** 写回被服务端拒收: 带的版本号对不上, 期间云端被写过, 这次什么也没写. */
+const STALE = Symbol("stale");
+
+/**
+ * 整份写回云端, 带上本机看到的版本号 (null = 不知道, 无条件写; 只用于没有版本号的老服务端).
+ * 成功返回写入后的版本号 (老服务端不回则 null); 版本号对不上返回 STALE.
+ */
+async function saveRemoteStorage(
+  snapshot: UserStorageSnapshot,
+  expectedVersion: number | null,
+): Promise<number | null | typeof STALE> {
+  const body = JSON.stringify(
+    expectedVersion == null ? snapshot : { ...snapshot, expected_version: expectedVersion },
+  );
+  let saved: unknown;
+  try {
+    saved = await apiJson<unknown>("/api/storage", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+      // keepalive 让关页面前的最后一次写回也能发出去, 但请求体超限时浏览器直接拒发.
+      keepalive: byteLength(body) <= KEEPALIVE_MAX_BYTES,
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) return STALE;
+    throw error;
+  }
+  const version = (saved as { version?: unknown } | null)?.version;
+  return typeof version === "number" && Number.isSafeInteger(version) ? version : null;
+}
+
+/**
+ * 一笔写回: 带版本号写; 被拒 (或本机没版本号) 就拉一次云端按 decideWrite 判断,
+ * 能推就带新版本号再写. 成功时已推进基线; 返回 "conflict" 时什么也没写.
+ */
+async function writeSnapshot(
+  snapshot: UserStorageSnapshot,
+  canon: string,
+): Promise<"written" | "conflict"> {
+  let expected = getVersion();
+  for (let round = 0; round <= MAX_STALE_RETRIES; round += 1) {
+    if (expected == null || round > 0) {
+      const remote = await fetchRemote();
+      const step = decideWrite({ remote: remote.canon, next: canon, baseline: getBaseline() });
+      if (step === "conflict") return "conflict";
+      if (step === "already_written") {
+        setBaseline(canon, remote.version);
+        return "written";
+      }
+      expected = remote.version;
+    }
+    const saved = await saveRemoteStorage(snapshot, expected);
+    if (saved !== STALE) {
+      setBaseline(canon, saved);
+      return "written";
+    }
+  }
+  return "conflict";
 }
 
 async function importLocalHistory(): Promise<void> {
@@ -275,6 +355,7 @@ async function importLocalHistory(): Promise<void> {
 /** 拉一次云端, 连同它的稳定序列化 (与基线、本机比对用). */
 async function fetchRemote(): Promise<{
   initialized: boolean;
+  version: number | null;
   snapshot: UserStorageSnapshot;
   canon: string;
 }> {
@@ -286,7 +367,12 @@ async function fetchRemote(): Promise<{
     user_coals: remote.user_coals,
     shovel_tons: remote.shovel_tons,
   };
-  return { initialized: remote.initialized, snapshot, canon: canonicalUserSnapshot(snapshot) };
+  return {
+    initialized: remote.initialized,
+    version: remote.version,
+    snapshot,
+    canon: canonicalUserSnapshot(snapshot),
+  };
 }
 
 /**
@@ -295,47 +381,61 @@ async function fetchRemote(): Promise<{
  */
 export async function initializeCloudStorage(): Promise<() => void> {
   resetSyncState();
-  const remote = await fetchRemote();
+  let remote = await fetchRemote();
   const local = getUserStorageSnapshot();
   const localCanon = canonicalUserSnapshot(local);
-  switch (
-    decideInit({
+  // 推本机时被服务端拒收 (期间别处先写了云端): 用新拉到的云端重新判断, 最多几轮.
+  for (let round = 0; ; round += 1) {
+    if (round > MAX_STALE_RETRIES) {
+      enterConflict();
+      break;
+    }
+    const action = decideInit({
       initialized: remote.initialized,
       pending: pendingFlag(),
       baseline: getBaseline(),
       local: localCanon,
       remote: remote.canon,
-    })
-  ) {
-    case "seed_cloud":
-      await saveRemoteStorage(local);
-      setBaseline(localCanon);
+    });
+    if (action === "seed_cloud") {
+      // 先标记: 两台设备同时首次登录、别处先建了这一行时, 本机这份算没同步的改动,
+      // 重判时不会被云端悄悄盖掉 (一致就清标记, 不一致交给用户二选一).
+      setPendingFlag(PENDING);
+      const saved = await saveRemoteStorage(local, remote.version);
+      if (saved === STALE) {
+        remote = await fetchRemote();
+        continue;
+      }
+      setBaseline(localCanon, saved);
       setPendingFlag(null);
-      break;
-    case "already_in_sync":
+    } else if (action === "already_in_sync") {
       // 上次 PUT 其实写成功了, 只是成功回调没跑 (页面被系统杀掉): 标记白留了, 清掉即可.
       setPendingFlag(null);
-      setBaseline(remote.canon);
-      break;
-    case "push_local":
+      setBaseline(remote.canon, remote.version);
+    } else if (action === "push_local") {
       // 推不上去也不拿云端旧值覆盖本机.
+      let saved: number | null | typeof STALE;
       try {
-        await saveRemoteStorage(local);
-        setPendingFlag(null);
-        setBaseline(localCanon);
+        saved = await saveRemoteStorage(local, remote.version);
       } catch (error) {
         setSyncState("error", errorMessage(error));
+        break;
       }
-      break;
-    case "conflict":
+      if (saved === STALE) {
+        remote = await fetchRemote();
+        continue;
+      }
+      setPendingFlag(null);
+      setBaseline(localCanon, saved);
+    } else if (action === "conflict") {
       // 选之前一个字节都不往云端写.
       enterConflict();
-      break;
-    case "adopt_cloud":
+    } else {
       replaceUserStorageSnapshot(remote.snapshot);
-      setBaseline(remote.canon);
+      setBaseline(remote.canon, remote.version);
       setPendingFlag(null);
-      break;
+    }
+    break;
   }
   try {
     await importLocalHistory();
@@ -376,16 +476,12 @@ export async function initializeCloudStorage(): Promise<() => void> {
       .catch(() => undefined)
       .then(async () => {
         if (conflict) return;
-        const remote = await fetchRemote();
-        const step = decideWrite({ remote: remote.canon, next: canon, baseline: getBaseline() });
-        if (step === "conflict") {
+        // 每笔写成功都推进基线与版本号 (队列是串行的, 在 writeSnapshot 里): 不然后一笔失败时
+        // 基线落后于云端, 下次初始化会把自己写的内容当成"别人改过".
+        if ((await writeSnapshot(snapshot, canon)) === "conflict") {
           enterConflict();
           return;
         }
-        if (step === "push") await saveRemoteStorage(snapshot);
-        // 每笔写成功都推进基线 (队列是串行的): 不然后一笔失败时基线落后于云端,
-        // 下次初始化会把自己写的内容当成"别人改过".
-        setBaseline(canon);
         if (write !== latestWrite) return;
         setPendingFlag(null);
         setSyncState("idle");
@@ -406,6 +502,8 @@ export async function initializeCloudStorage(): Promise<() => void> {
   };
 }
 
+const STALE_AGAIN_MESSAGE = "云端刚刚又被别处改过, 请再选一次";
+
 /**
  * 冲突二选一: 「用云端」放弃本机没同步的改动 (含冲突期间接着做的); 「用本机」覆盖云端
  * (另一台设备的改动会丢). 选择在横幅里做出, 见 SyncBanner.
@@ -420,7 +518,7 @@ export async function resolveSyncConflict(choice: "local" | "cloud"): Promise<vo
       const remote = await fetchRemote();
       // conflict 先留着, replace 派发的事件才不会触发一次回写.
       replaceUserStorageSnapshot(remote.snapshot);
-      setBaseline(remote.canon);
+      setBaseline(remote.canon, remote.version);
       conflict = false;
       setPendingFlag(null);
       setSyncState("idle");
@@ -428,8 +526,12 @@ export async function resolveSyncConflict(choice: "local" | "cloud"): Promise<vo
     }
     const snapshot = getUserStorageSnapshot();
     const canon = canonicalUserSnapshot(snapshot);
-    await saveRemoteStorage(snapshot);
-    setBaseline(canon);
+    // 用户选了覆盖云端, 覆盖的是"现在的云端": 拉一次拿版本号带着写. 拉与写之间又被别处写了,
+    // 服务端拒收, 留在冲突里请用户再选一次 (那份新改动用户还没见过, 不能替他盖掉).
+    const remote = await fetchRemote();
+    const saved = await saveRemoteStorage(snapshot, remote.version);
+    if (saved === STALE) throw new Error(STALE_AGAIN_MESSAGE);
+    setBaseline(canon, saved);
     conflict = false;
     setPendingFlag(null);
     setSyncState("idle");
