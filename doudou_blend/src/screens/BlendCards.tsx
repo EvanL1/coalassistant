@@ -23,6 +23,7 @@ const EVALUATION_STATUS_LABEL: Record<EvaluationStatus, string> = {
 
 const EVALUATION_METHOD_LABEL: Record<EvaluationMethod, string> = {
   Linear: "线性加权",
+  StampCharging: "捣固公式估算",
   ProvisionalLinear: "暂行线性",
   AffineCalibration: "仿射校准",
   Histogram: "直方图复验",
@@ -258,9 +259,8 @@ export function IndicatorCard({ result }: { result: BlendResult }) {
                 {ic.model?.version ? ` · ${ic.model.version}` : ""}
                 {ic.model?.in_domain === false ? " · 训练域外" : ""}
               </div>
-              {/* 第二个 CSR 估计: 按配合煤挥发/G/Y 推 (捣固), 与上面的单煤加权并列.
-                  公式精度在个位数, 只给一位小数. */}
-              {key === "CSR" && result.csr_stamp_estimate != null && (
+              {/* 历史结果可能另存了捣固参考值，保留当时使用的判定口径。 */}
+              {key === "CSR" && method !== "StampCharging" && result.csr_stamp_estimate != null && (
                 <div className="indicator-meta">
                   捣固公式估算 {result.csr_stamp_estimate.toFixed(1)} · 仅供参考, 不参与达标判定
                   {ic.min != null && result.csr_stamp_estimate < ic.min

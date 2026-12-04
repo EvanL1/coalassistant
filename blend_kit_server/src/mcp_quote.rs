@@ -35,7 +35,7 @@ pub(super) fn tool(quantity: &Value, specs: &Value) -> (&'static str, Value) {
 /// 存没存档不在这里说: 真正落库在调用方, 存完才知道成败, 那句结论由它补到文本结尾.
 pub(super) fn quote_blend(args: &Map<String, Value>, context: &Context) -> Result<String, String> {
     let built = build(args, context)?;
-    let result = solve(&built, context)?;
+    let result = solve(&built)?;
     Ok(format_result(&built, &result))
 }
 

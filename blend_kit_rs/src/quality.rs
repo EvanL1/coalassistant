@@ -6,6 +6,7 @@
 //! - `MetricFormula`: 建 LP 行与体检共用的表达式。
 
 use crate::model::*;
+use crate::predict::{stamp_csr, stamp_m40, stamp_m40_for_csr, valid_stamp_m40, STAMP_PEAK_CSR};
 
 /// 判定规则自己那一层的容限: 把"落在档位边界上"的浮点噪声吸掉 (`judged_value` 与
 /// 合同界的贴格, 见 `snap_to_grid`)，以及 `raw_pass` —— 后者只区分"✓"和
@@ -96,7 +97,7 @@ const BINDING_TOL: f64 = 0.05;
 /// 同样可能发作。
 ///
 /// 现在 `check_value` 对原值判不过、又贴着执行界 (越界不超过放行量) 的值按方向先推
-/// 再量化: 上界判 `judged(值 − 放行量)`, 下界判 `judged(值 + 放行量)`。外面还有一道
+/// 再量化；Raw 直接采用合同界。量化模式下，上界判 `judged(值 − 放行量)`, 下界判 `judged(值 + 放行量)`。外面还有一道
 /// 闸 —— 离执行界不得超过放行量。这条后果链切断后, 抬本值不再会引入假不可行。
 /// 原值本来就判得过的不推: 推了不改变结论, 只会让展示的判定值少一格
 /// (`tests/judging_grid.rs` 的 `test_judged_value_of_an_in_bound_value_is_its_own_grid_cell`)。
@@ -157,12 +158,12 @@ pub(crate) fn judging_allowance(value: f64, executed: f64, rule: &AcceptanceRule
 
 /// 一项指标按配比算出来的式子: `intercept + Σ分子·x / Σ分母·x`.
 ///
-/// 现在八项指标都是按配比线性加权 ([`formula_for`]): `intercept` 恒为 0, 分母恒为 1.
+/// 捣固 CSR 的线性量为 M40，其余指标直接按配比加权。当前截距为 0，分母系数为 1。
 /// 这两样留着不删, 是因为去掉它们会改变浮点运算的次序 (`0.0 + x`、`x / Σ配比`),
 /// 结果的末位不保证不变.
 #[derive(Debug, Clone)]
 pub(crate) struct MetricFormula {
-    /// 分子系数 (各煤的指标值; 煤阶交互会平移 CSR 这一行).
+    /// 每种煤的线性量；CSR 存 M40。
     pub numerators: Vec<f64>,
     /// 分母系数.
     pub denominators: Vec<f64>,
@@ -193,10 +194,35 @@ impl MetricFormula {
         if !denominator.is_finite() || denominator <= 1e-12 {
             return None;
         }
-        Some(self.intercept + dot(&self.numerators, ratios) / denominator)
+        let value = self.intercept + dot(&self.numerators, ratios) / denominator;
+        if self.method == EvaluationMethod::StampCharging {
+            valid_stamp_m40(value).then(|| stamp_csr(value).max(0.0))
+        } else {
+            Some(value)
+        }
     }
 
-    /// 把 `evaluate(x) <= upper` 编译为 `a·x <= b`.
+    /// 将合同执行界转换成这一行的线性量。捣固的线性量是 M40，合同仍以 CSR 表示。
+    pub fn contract_row(&self, direction: Direction, limit: f64) -> Option<(Vec<f64>, f64)> {
+        let target = if self.method == EvaluationMethod::StampCharging {
+            if (direction == Direction::Lower && limit > STAMP_PEAK_CSR)
+                || (direction == Direction::Upper && limit < 0.0)
+            {
+                // 超出整个模型值域：0 ≤ −1 是有不可行证书的约束。
+                return Some((vec![0.0; self.numerators.len()], -1.0));
+            }
+            stamp_m40_for_csr(limit.clamp(0.0, STAMP_PEAK_CSR))
+        } else {
+            limit
+        };
+        match direction {
+            Direction::Upper => Some(self.upper_constraint(target)),
+            Direction::Lower => Some(self.lower_constraint(target)),
+            Direction::Range => None,
+        }
+    }
+
+    /// 把线性量上限编译成 LP 行。
     pub fn upper_constraint(&self, upper: f64) -> (Vec<f64>, f64) {
         let shifted = upper - self.intercept;
         (
@@ -209,7 +235,7 @@ impl MetricFormula {
         )
     }
 
-    /// 把 `evaluate(x) >= lower` 编译为 `a·x <= b`.
+    /// 把线性量下限编译成 LP 行。
     pub fn lower_constraint(&self, lower: f64) -> (Vec<f64>, f64) {
         let shifted = lower - self.intercept;
         (
@@ -416,9 +442,13 @@ pub(crate) fn check_value(
             // 只在这一种情况下推. 界内的值照原值算 —— 不然正好压在格线上的值会被推到
             // 前一格 (灰分 10.30 显示成判定值 10.2); 离执行界更远的不是残差, 也照原值算
             // —— 不然判了 Fail, 展示的判定值却还在界内.
+            // Raw 没有格线，残差只贴回合同界，展示值不应多出一整份放行量。
             let plain = judged_value(value, &rule);
             let lenient = if plain > limit && distance >= -allow {
-                judged_value(value - allow, &rule)
+                match rule.mode {
+                    AcceptanceMode::Raw => limit,
+                    _ => judged_value(value - allow, &rule),
+                }
             } else {
                 plain
             };
@@ -436,7 +466,10 @@ pub(crate) fn check_value(
             // 与上界同理: 原值判不过、且离执行界不超过放行量时才往里推.
             let plain = judged_value(value, &rule);
             let lenient = if plain < limit && distance >= -allow {
-                judged_value(value + allow, &rule)
+                match rule.mode {
+                    AcceptanceMode::Raw => limit,
+                    _ => judged_value(value + allow, &rule),
+                }
             } else {
                 plain
             };
@@ -480,6 +513,20 @@ pub(crate) fn check_value(
 }
 
 pub(crate) fn formula_for(indicator: &str, coals: &[&Coal]) -> Option<MetricFormula> {
+    if indicator == "CSR" {
+        let m40 = coals
+            .iter()
+            .map(|coal| {
+                let m40 = stamp_m40(coal.get("V")?, coal.get("G")?, coal.get("Y")?);
+                m40.is_finite().then_some(m40)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(MetricFormula::linear(
+            m40,
+            EvaluationMethod::StampCharging,
+            false,
+        ));
+    }
     let proxy: Vec<f64> = coals
         .iter()
         .map(|coal| coal.get(indicator))
@@ -489,7 +536,7 @@ pub(crate) fn formula_for(indicator: &str, coals: &[&Coal]) -> Option<MetricForm
         // 这三项在求解器中按质量加权，算法本身可精确复算。
         "S" | "A" | "M" => (EvaluationMethod::Linear, true),
         // 其余指标混合后并不严格线性, 加权值只是估算, 不冒充已验证的结果。
-        "V" | "G" | "Y" | "petro" | "CSR" => (EvaluationMethod::ProvisionalLinear, false),
+        "V" | "G" | "Y" | "petro" => (EvaluationMethod::ProvisionalLinear, false),
         _ => (EvaluationMethod::Unavailable, false),
     };
     Some(MetricFormula::linear(proxy, method, verified))

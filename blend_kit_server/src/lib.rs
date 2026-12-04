@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -60,25 +60,13 @@ const MAX_MCP_MESSAGES: usize = 16;
 /// 调用方记下原因后退出.
 pub async fn app(public_dir: PathBuf, auth: AuthConfig) -> Result<Router, String> {
     let database = database::connect_from_env().await?;
-    // k 启动时读一次, 之后只由 PUT /api/admin/settings 更新 —— 求解路径不碰库.
-    let rank_k = match database.as_ref() {
-        Some(pool) => admin::load_rank_interaction_k(pool).await,
-        None => None,
-    };
     if let Some(pool) = database.clone() {
         let master: serde_json::Value =
             serde_json::from_str(blend_kit::master_json()).unwrap_or_default();
         mcci::spawn_daily(pool.clone(), &master);
         coal_prices::spawn_hourly(pool);
     }
-    Ok(app_with_state(
-        public_dir,
-        AppState {
-            auth,
-            database,
-            rank_k: Arc::new(RwLock::new(rank_k)),
-        },
-    ))
+    Ok(app_with_state(public_dir, AppState { auth, database }))
 }
 
 /// 密钥名字上限, 与迁移里的 CHECK 一致.
@@ -257,24 +245,6 @@ impl AuthConfig {
 struct AppState {
     auth: AuthConfig,
     database: Option<PgPool>,
-    /// 管理端设置的煤阶交互 k (内存缓存). 单实例部署; 多实例时其他实例要重启才生效.
-    rank_k: Arc<RwLock<Option<f64>>>,
-}
-
-impl AppState {
-    fn rank_k(&self) -> Option<f64> {
-        *self
-            .rank_k
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn set_rank_k(&self, k: Option<f64>) {
-        *self
-            .rank_k
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = k;
-    }
 }
 
 pub fn app_with_auth(public_dir: PathBuf, auth: AuthConfig) -> Router {
@@ -283,7 +253,6 @@ pub fn app_with_auth(public_dir: PathBuf, auth: AuthConfig) -> Router {
         AppState {
             auth,
             database: None,
-            rank_k: Arc::default(),
         },
     )
 }
@@ -486,8 +455,18 @@ fn routes() -> Vec<RouteDef> {
         route(Admin, Post, "/api/admin/keys", create_api_key),
         route(Admin, Delete, "/api/admin/keys/{id}", revoke_api_key),
         route(Admin, Get, "/api/admin/settings", admin::get_settings),
-        route(Admin, Put, "/api/admin/settings", admin::put_settings),
-        route(Admin, Get, "/api/admin/calibration", admin::calibration),
+        route(
+            Admin,
+            Put,
+            "/api/admin/settings",
+            admin::retired_rank_setting,
+        ),
+        route(
+            Admin,
+            Get,
+            "/api/admin/calibration",
+            admin::retired_rank_setting,
+        ),
         route(Admin, Get, "/api/admin/csr-model", admin::csr_model),
         route(DataWriter, Post, "/api/master/coals", update_coal_data),
         route(
@@ -788,7 +767,7 @@ async fn logout() -> Response {
         .into_response()
 }
 
-async fn solve(State(state): State<AppState>, request: Request<Body>) -> Response {
+async fn solve(request: Request<Body>) -> Response {
     let body = match axum::body::to_bytes(request.into_body(), 2 * 1024 * 1024).await {
         Ok(body) => body,
         Err(error) => {
@@ -813,9 +792,7 @@ async fn solve(State(state): State<AppState>, request: Request<Body>) -> Respons
         }
     };
 
-    // 管理端设了煤阶交互 k 时, 对没自带 rank_interaction 的请求注入; 没设时原样求解.
-    // k 取内存缓存, 不碰库.
-    let input = admin::inject_rank_interaction(input, state.rank_k()).into_owned();
+    let input = input.to_owned();
     // 求解是纯 CPU 计算 (带价格稳健性分析时要改价重解上百次), 挪出异步线程, 免得卡住
     // 同一 worker 上的其他请求; 并发与时长受 limits 约束.
     let output = limits::run_solver(move || blend_kit::solve_json(&input))
@@ -1661,7 +1638,7 @@ fn mcp_internal_errors(ids: Vec<serde_json::Value>, message: &str) -> Vec<serde_
         .collect()
 }
 
-/// 求解要用的线上数据: 合并后的煤库、网页账号保存的合同与煤池、当前生效的基准报价、煤阶交互 k.
+/// 求解要用的线上数据: 合并后的煤库、网页账号保存的合同与煤池、当前生效的基准报价。
 /// 估价快照与行情只在这批消息里有工具用得着时才读; 读不到不算错, 工具照旧输出或如实说取不到.
 async fn load_mcp_context(
     state: &AppState,
@@ -1696,7 +1673,6 @@ async fn load_mcp_context(
         master,
         storage,
         benchmarks,
-        rank_k: state.rank_k(),
         coal_prices,
         market,
         today: mcci::beijing_today(),
@@ -2103,18 +2079,23 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 admin.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
+                match (method, uri) {
+                    ("GET", "/api/admin/settings") => StatusCode::OK,
+                    ("PUT", "/api/admin/settings") | ("GET", "/api/admin/calibration") =>
+                        StatusCode::GONE,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                },
                 "{method} {uri}"
             );
         }
     }
 
-    /// 设置校验在碰库之前: 非法 k 一律 400.
+    /// 旧客户端不能再开启或改写已经退役的 k 设置。
     #[tokio::test]
-    async fn test_put_settings_rejects_invalid_k() {
+    async fn test_put_settings_rejects_retired_rank_setting() {
         for body in [
-            r#"{"rank_interaction_k":-1}"#,
-            r#"{"rank_interaction_k":"x"}"#,
+            r#"{"rank_interaction_k":66}"#,
+            r#"{"rank_interaction_k":null}"#,
             "{}",
         ] {
             let response = test_app()
@@ -2126,7 +2107,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "body={body}");
+            assert_eq!(response.status(), StatusCode::GONE, "body={body}");
         }
     }
 
@@ -2203,53 +2184,12 @@ mod tests {
         assert!(started.elapsed() >= LOGIN_FAILURE_DELAY - Duration::from_millis(50));
     }
 
-    const SOLVE_FIXTURE: &str = r#"{
-        "coals": [
-            {"name": "焦煤", "props": {"S": 0.5, "A": 9, "V": 24, "G": 85, "Y": 16, "petro": 0.1, "CSR": 66, "M": 8}, "fob": 1200, "frt": 0},
-            {"name": "瘦煤", "props": {"S": 0.5, "A": 9, "V": 14, "G": 40, "Y": 8, "petro": 0.1, "CSR": 55, "M": 8}, "fob": 700, "frt": 0}
-        ],
-        "specs": [{"indicator": "CSR", "direction": "Lower", "min": 60, "enforcement": "Hard", "enabled": true}],
-        "truncate_decimal": false
-    }"#;
-
-    async fn solve_with_cached_k(k: Option<f64>) -> Value {
-        let router = app_with_state(
-            PathBuf::from("missing-public"),
-            AppState {
-                auth: AuthConfig::new("tester", "secret", "test-session-token", false),
-                database: None,
-                rank_k: Arc::new(RwLock::new(k)),
-            },
-        );
-        let response = router
-            .oneshot(authenticated_request(
-                "POST",
-                "/api/solve",
-                Body::from(SOLVE_FIXTURE),
-            ))
-            .await
-            .unwrap();
-        serde_json::from_str(&response_text(response).await).unwrap()
-    }
-
-    /// 求解从内存缓存取 k (此处没有数据库): 有 k 时注入, 没有时不计交互.
-    #[tokio::test]
-    async fn test_solve_uses_cached_rank_k() {
-        let with_k = solve_with_cached_k(Some(66.0)).await;
-        assert_eq!(with_k["ok"], true);
-        assert!(with_k["csr_interaction_penalty"].as_f64().is_some());
-
-        let without = solve_with_cached_k(None).await;
-        assert_eq!(without["ok"], true);
-        assert!(without["csr_interaction_penalty"].is_null());
-    }
-
     /// Cookie 鉴权的写接口缺 JSON Content-Type 一律 415 (鉴权之后、碰库之前).
     #[tokio::test]
     async fn test_admin_cookie_writes_require_json_content_type() {
         for (method, uri, body) in [
             ("POST", "/api/master/coals", r#"{"updates":[]}"#),
-            ("PUT", "/api/admin/settings", r#"{"rank_interaction_k":50}"#),
+            ("POST", "/api/admin/benchmarks", r#"{}"#),
         ] {
             for content_type in [
                 None,
@@ -2279,14 +2219,14 @@ mod tests {
         let response = test_app()
             .oneshot(
                 Request::builder()
-                    .method("PUT")
-                    .uri("/api/admin/settings")
+                    .method("POST")
+                    .uri("/api/admin/benchmarks")
                     .header(
                         header::COOKIE,
                         "doudou_session=admin-session-token-0123456789abcdef",
                     )
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-                    .body(Body::from(r#"{"rank_interaction_k":-1}"#))
+                    .body(Body::from("{}"))
                     .unwrap(),
             )
             .await
@@ -2698,7 +2638,6 @@ mod tests {
                 ADMIN,
             ),
             database: None,
-            rank_k: Arc::default(),
         };
         let ok = StatusCode::OK;
         let no = StatusCode::UNAUTHORIZED;

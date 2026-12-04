@@ -261,7 +261,6 @@ fn mcp_context() -> crate::mcp::Context {
             json!({"name": "焦煤基准", "coal_type": "焦煤", "props": {"S": 1.3},
                                 "price": 2000.0, "date": "2026-11-01"}),
         ],
-        rank_k: None,
         coal_prices: None,
         market: None,
         today: "2026-11-14".parse().unwrap(),

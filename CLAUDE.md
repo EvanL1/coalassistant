@@ -49,9 +49,9 @@ effects from oven effects).
 computes slack + `binding` flags) →
 result is post-processed into three business views: cost breakdown, physical orders, indicator check.
 `seed.rs` loads the embedded master DB + status state machine; `predict.rs` holds the measured-CSR
-regression fit (only for the admin status page) and the stamp-charging CSR estimate — neither feeds the solver.
-`rank_interaction.rs` is the opt-in blend-incompatibility term (`BlendRequest.rank_interaction`: CSR − k·Var(Ro),
-linearized per round so the LP stays linear); absent or k = 0 must leave results byte-identical.
+regression fit for the admin status page. The contract CSR uses the stamp-charging model on blended V/G/Y
+(ρ = 1.0 t/m³, no ash-composition correction). The solver enforces CSR bounds in M40 space and reports
+the estimated CSR as `StampCharging`. Single-coal CSR stays available for procurement terms and pricing.
 `pricing.rs` is the standalone **estimation module** (估价模块): quality index (1000-point premiums/discounts from
 `price_factor.adjusts`) + pricing against **benchmarks** (`price_factor.benchmarks`: dated market quotes per coal type) —
 each coal is priced by **indicator distance, not by coal type** (`price_factor.matching`): distance = premium differences
@@ -191,9 +191,9 @@ cargo run --release --bin doudou -- --profile admin login <账号>   # 线上命
 ```
 
 **线上命令行 `doudou`** (`blend_kit_server/src/bin/doudou.rs`): 登录线上服务, 走 `/api/*`, 与网页同一套数据
-(煤库覆盖值、后台设的 k、历史)。`--profile` 切换账号 (普通用户 / 管理员), 档案存 `~/.config/doudou/profiles.json`
+(煤库覆盖值、合同、历史)。`--profile` 切换账号 (普通用户 / 管理员), 档案存 `~/.config/doudou/profiles.json`
 (600, 只存会话 cookie)。密码读 `DOUDOU_PASSWORD` 或终端输入。命令: `login/logout/whoami/profiles`、`solve/eval`、
-`master`、`history [measured <id>]`、`admin settings [--k|--off]|calibration|csr-model|keys|overrides`、`api <METHOD> <路径>`。
+`master`、`history [measured <id>]`、`admin csr-model|keys|overrides`、`api <METHOD> <路径>`。
 `blend` 只在本机用内置 master 离线算; 要和用户看到的一致, 用 `doudou`。
 
 **MCP 入口 `/mcp`** (手机 Agent, 如 Kimi; 配煤咨询按 打分 → 计算 → 询价 → 再计算 四步走): 无状态 JSON-RPC, 六个工具
@@ -227,7 +227,7 @@ npm run check:rules  # 前端分层约定 (见下 "机器检查的约定")
   且占比极小 —— 可行域薄到求解精度以下的反例单列在 `#[ignore]` 里);
   输出的配方回放后结论一致; 超出合同一格必判不达标; 整铲之和等于总铲数; 可选开关缺省时输出逐字节相同;
   估价对基准价齐次; 计价项的拒收线与合同界按同一条判定规则判, 求解给出的配方回放后不判越线 (安全余量只留在
-  LP 一侧); 不可行时给出的放宽建议 (`relax_to`) 照着改必须真解得出, 含开了煤阶交互、按整铲配的请求。
+  LP 一侧); 不可行时给出的放宽建议 (`relax_to`) 照着改必须真解得出, 含按整铲配的请求。
   执行界、判定一格、放行量只在 `quality.rs` 各有一个函数 (`executed_upper/lower`、`quantum`、
   `judging_allowance`), 不要在别处再写一遍公式。
 - **输出逐字节确定**: 会序列化的映射用 `BTreeMap`, 不用 `HashMap` (`tests/deterministic_output.rs`)。

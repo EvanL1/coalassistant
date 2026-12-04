@@ -424,7 +424,7 @@ mod tests {
         assert!(s_check.binding, "S 约束应该 binding");
     }
 
-    // ===== 录入的 CSR =====
+    // ===== 捣固 CSR =====
 
     fn linbei() -> Coal {
         coal_from_tuple(
@@ -441,12 +441,14 @@ mod tests {
             .value
     }
 
-    /// 体检里的 CSR 是各煤录入值按配比加权: 单煤池就是录入的 70.
+    /// 无单煤 CSR 化验照样能用挥发、G、Y 判定捣固合同。
     #[test]
-    fn test_no_observations_keeps_recorded_csr() {
+    fn test_stamp_charging_uses_v_g_y_even_without_coal_csr() {
+        let mut coal = linbei();
+        coal.props.remove("CSR");
         let req = BlendRequest {
-            coals: vec![linbei()],
-            specs: vec![],
+            coals: vec![coal],
+            specs: vec![Spec::lower("CSR", 65.0)],
             total_quantity: None,
             truncate_decimal: false,
             fixed_ratios: None,
@@ -458,7 +460,23 @@ mod tests {
         };
         let r = solve(&req);
         assert!(r.ok);
-        assert!((csr_value(&r) - 70.0).abs() < 1e-6, "无观测应保留 CSR=70");
+        assert!((csr_value(&r) - predict::csr_stamp_charging(22., 93., 17., None)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stamp_requires_an_in_domain_recipe_to_judge_strength() {
+        let mut input = serde_json::json!({
+            "coals":[{"name":"煤","props":{"V":20,"G":90,"Y":40},"fob":1000,"frt":0}],
+            "specs":[{"indicator":"CSR","direction":"Lower","min":65}]
+        });
+        let optimum: BlendResult = serde_json::from_str(&solve_json(&input.to_string())).unwrap();
+        assert!(!optimum.ok && optimum.undetermined, "{:?}", optimum.reason);
+        assert!(optimum.infeasible_bounds.is_empty());
+        input["fixed_ratios"] = serde_json::json!({"煤":1});
+        let fixed: BlendResult = serde_json::from_str(&solve_json(&input.to_string())).unwrap();
+        assert!(fixed.ok);
+        assert_eq!(fixed.quality_status, QualityStatus::NeedsReview);
+        assert!(fixed.csr_stamp_estimate.is_none());
     }
 
     // ===== 安全余量 margin (调研 2026-07-04 阶段 0) =====
@@ -653,8 +671,8 @@ mod tests {
         let r: BlendResult = serde_json::from_str(&out).unwrap();
         assert!(r.ok);
         assert!(
-            (csr_value(&r) - 70.0).abs() < 1e-6,
-            "基础 JSON 求解应保留录入 CSR"
+            (csr_value(&r) - predict::csr_stamp_charging(22., 93., 17., None)).abs() < 1e-6,
+            "旧观测字段不应改变捣固 CSR"
         );
     }
 

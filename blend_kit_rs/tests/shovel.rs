@@ -263,8 +263,8 @@ fn test_min_ratio_on_culled_coal_does_not_block_rounding() {
     req.total_quantity = Some(99.0);
     req.shovel_tons = Some(3.0);
     req.min_ratios.insert("丙".into(), 0.2);
-    let csrless = req.coals.iter().position(|c| c.name == "丙").unwrap();
-    req.coals[csrless].props.remove("CSR");
+    let missing_y = req.coals.iter().position(|c| c.name == "丙").unwrap();
+    req.coals[missing_y].props.remove("Y");
     let result = solve(&req);
     assert!(result.ok, "{:?}", result.reason);
     assert!(

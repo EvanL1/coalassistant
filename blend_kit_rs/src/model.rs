@@ -315,7 +315,7 @@ pub struct BlendRequest {
     /// None = 正常求最低成本配方.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_ratios: Option<BTreeMap<String, f64>>,
-    /// 煤阶交互罚项 (配煤不相容). None 或 k = 0 = 不启用, 结果与不传完全相同.
+    /// 旧版煤阶交互输入，保留反序列化兼容；新求解固定使用捣固公式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank_interaction: Option<RankInteraction>,
     /// 价格因子 (按质量估每种煤应值多少钱, 算法在 [`crate::pricing`]). 默认只做评估; `estimate_unpriced` 时
@@ -354,7 +354,7 @@ fn default_swing_range() -> f64 {
     300.0
 }
 
-/// 煤阶交互: CSR配 = Σxᵢ·CSRᵢ − k·D, D = 配比加权的煤阶 (镜质组反射率 Ro) 方差.
+/// 旧版煤阶交互参数（仅兼容历史数据）: CSR配 = Σxᵢ·CSRᵢ − k·D, D = 配比加权的煤阶 (镜质组反射率 Ro) 方差.
 /// 两种煤煤阶差得越远、比例越接近对半, D 越大 —— 表达"单做各 65、双做降到 60".
 /// Ro 由挥发换算 (见 `rank_interaction` 模块).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -725,8 +725,7 @@ pub struct IndicatorCheck {
     /// 是否 binding (顶格): slack 接近 0 且非负.
     /// binding 集合是谈判方向的逆向归因依据.
     pub binding: bool,
-    /// 简单加权值 Σxᵢ·vᵢ. 与 `value` 是同一个量, 只差"除以 Σ配比"那一步的浮点末位;
-    /// 保留是为了不改输出形状.
+    /// 旧客户端的参考值；捣固 CSR 与 evaluated_value 相同。
     pub proxy_value: Option<f64>,
     /// 与 `value` 同值 (算不出时为 None); 保留是为了不改输出形状.
     pub evaluated_value: Option<f64>,
@@ -734,8 +733,7 @@ pub struct IndicatorCheck {
     pub judged_value: Option<f64>,
     /// 恒为 None; 保留是为了不改输出形状.
     pub uncertainty: Option<f64>,
-    /// 现在只会是 `Linear` (硫/灰/水分, 可精确复算)、`ProvisionalLinear` (其余, 线性估算)
-    /// 或 `Unavailable` (算不出).
+    /// 指标采用的计算方法；捣固合同标记为 StampCharging。
     #[serde(default)]
     pub method: EvaluationMethod,
     #[serde(default)]
@@ -753,6 +751,7 @@ pub enum EvaluationMethod {
     #[default]
     Linear,
     ProvisionalLinear,
+    StampCharging,
     AffineCalibration,
     Histogram,
     Moments,
@@ -838,7 +837,7 @@ pub struct InfeasibleBound {
     /// 认不认就取决于 LP 相对容限与解后复核绝对容限谁松谁紧 —— 实测同一单 11.3 不认、
     /// 11.4 认. 所以 core 逐档真解一遍, 这里给的是**真解得出配方**的那一档.
     ///
-    /// 三, 真解要按用户实际走的那条流程: 开了煤阶交互、按整铲配的请求, 给的数是带着这两样
+    /// 三, 真解要按用户实际走的那条流程: 按整铲配的请求，给的数是按整铲
     /// 解得出的 (`optimizer::confirm_relax_targets`), 不是在拿掉它们之后的简化问题上解得出的.
     ///
     /// 换言之它回答的是"我该往合同里填几", 不是"数学下限是几"; 两者可能差一档.
@@ -881,13 +880,13 @@ pub struct BlendResult {
     #[serde(default)]
     pub evaluation_iterations: usize,
     /// 捣固炼焦 CSR 估算 ([`crate::predict::csr_stamp_charging`]), 由本结果体检里的
-    /// 挥发/G/Y 算出; 只展示, 不参与求解。缺任一输入或无解时为 None.
+    /// 挥发/G/Y 算出，与新结果的 CSR 合同值相同；旧存档把它作为参考值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csr_stamp_estimate: Option<f64>,
-    /// 启用煤阶交互时: 本配方的煤阶方差 D (%²). 未启用为 None.
+    /// 历史配方的煤阶方差 D (%²)。新求解为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank_variance: Option<f64>,
-    /// 启用煤阶交互时: CSR 因此扣掉的点数 k·D (体检里的 CSR 已扣过). 未启用为 None.
+    /// 历史配方扣掉的煤阶交互点数 k·D。新求解为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csr_interaction_penalty: Option<f64>,
     /// 按整铲配时, 为凑成整铲留余量重配而比不凑整的配方多花的成本 (元/吨). 没走这一步为 None.

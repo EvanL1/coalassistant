@@ -10,7 +10,6 @@ import { McciCard } from "./McciCard";
 import { CoalOverridesCard } from "./admin/CoalOverridesCard";
 import { QuoteCompareCard } from "./admin/QuoteCompareCard";
 import { CsrModelCard } from "./admin/CsrModelCard";
-import { RankInteractionCard } from "./admin/RankInteractionCard";
 
 export function AdminScreen() {
   return (
@@ -37,7 +36,6 @@ export function AdminScreen() {
         </button>
       </div>
 
-      <RankInteractionCard />
       <CsrModelCard />
       <McciCard />
       <BenchmarkCard />

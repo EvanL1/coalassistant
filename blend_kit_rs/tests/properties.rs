@@ -328,7 +328,16 @@ fn plant(case: &PlantedCase) -> Planted {
         if !slot.on {
             continue;
         }
-        let value = mixed(indicator);
+        let value = if *indicator == "CSR" {
+            let Ok(csr) = predict::csr_stamp_in_domain(mixed("V"), mixed("G"), mixed("Y"), None)
+            else {
+                // 预埋配方须有可判定的合同值。
+                continue;
+            };
+            csr
+        } else {
+            mixed(indicator)
+        };
         let (mode, decimals) = slot.rule.resolve(case.truncate_decimal);
         let (low, high) = (f64::from(slot.slack_low), f64::from(slot.slack_high));
         let mut tolerance = 0.0;
@@ -816,7 +825,7 @@ fn grid_case() -> impl Strategy<Value = GridCase> {
         ("V", 15.0, 38.0),
         ("G", 50.0, 100.0),
         ("Y", 8.0, 25.0),
-        ("CSR", 40.0, 72.0),
+        ("CSR", 40.0, 68.0),
         ("M", 7.0, 13.0),
     ]);
     let mode = prop::sample::select(vec![
@@ -872,7 +881,14 @@ fn p3_judging_follows_the_grid() {
             "单煤",
             (0.5, 9.0, 24.0, 85.0, 16.0, 0.1, 65.0, 10.0, 1500.0, 50.0),
         );
-        coal.props.insert(case.indicator.into(), value);
+        if case.indicator == "CSR" {
+            // 构造能产生指定强度的单煤，保留每个判定格线的原有覆盖。
+            let m40 = 99.0 - ((72.452 - value) / 0.032).sqrt();
+            let y = (m40 - 87.5 + 1.14 * 24.0 - 0.036 * 85.0) / 1.13;
+            coal.props.insert("Y".into(), y);
+        } else {
+            coal.props.insert(case.indicator.into(), value);
+        }
         let mut spec = if case.upper {
             Spec::upper(case.indicator, bound)
         } else {

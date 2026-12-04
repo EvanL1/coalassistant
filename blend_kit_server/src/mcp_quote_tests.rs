@@ -35,7 +35,6 @@ fn context() -> Context {
             json!({"name": "吕梁高硫瘦煤", "coal_type": "瘦煤", "props": {"S": 2.8},
                    "price": 1860.0, "date": "2026-10-09"}),
         ],
-        rank_k: None,
         coal_prices: None,
         market: None,
         today: "2026-11-14".parse().unwrap(),

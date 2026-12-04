@@ -55,7 +55,6 @@ pub struct Context {
     pub storage: UserStorage,
     /// 当前生效的基准报价 (分煤种, 带日期).
     pub benchmarks: Vec<Value>,
-    pub rank_k: Option<f64>,
     /// 共享煤库最新一天的估价快照 (带前一日价与一周后的预测价); 读不到或还没有为 None.
     pub coal_prices: Option<CoalPriceSnapshot>,
     /// 钢铁网炼焦煤指数总览 ([`crate::mcci::overview`] 的各行: 序列配置 + 升序的值 + 预测);
@@ -455,7 +454,7 @@ fn blend(args: &Map<String, Value>, context: &Context, fixed: bool) -> Result<St
         quotes: None,
     };
     let built = assemble(context, &options)?;
-    let result = solve(&built, context)?;
+    let result = solve(&built)?;
     Ok(format_result(&built, &result))
 }
 
@@ -498,10 +497,9 @@ fn assemble(context: &Context, options: &TodayOptions) -> Result<today::TodayReq
     today::build(&context.master, &context.storage, &market, options)
 }
 
-/// 求解组装好的请求 (注入后台设的煤阶交互 k), 结果按核心的类型读回来 —— 字段改名时编译器会报.
-fn solve(built: &today::TodayRequest, context: &Context) -> Result<BlendResult, String> {
+/// 求解组装好的请求, 结果按核心的类型读回来 —— 字段改名时编译器会报.
+fn solve(built: &today::TodayRequest) -> Result<BlendResult, String> {
     let body = built.request.to_string();
-    let body = crate::admin::inject_rank_interaction(&body, context.rank_k);
     serde_json::from_str(&blend_kit::solve_json(&body))
         .map_err(|e| format!("求解结果解析失败: {e}"))
 }
@@ -676,8 +674,13 @@ fn format_result(built: &today::TodayRequest, result: &BlendResult) -> String {
             out.push(indicator_line(check, spec_of(&check.indicator)));
         }
     }
-    if let Some(stamp) = result.csr_stamp_estimate {
-        let csr = checks.iter().find(|c| c.indicator == "CSR");
+    let csr = checks.iter().find(|c| c.indicator == "CSR");
+    // 旧结果的捣固估值是独立参考；新结果的 CSR 指标行本身就是捣固值。
+    if let Some(stamp) = result.csr_stamp_estimate.filter(|_| {
+        csr.is_some_and(|c| {
+            c.method != EvaluationMethod::StampCharging && c.method != EvaluationMethod::Unavailable
+        })
+    }) {
         out.push(stamp_line(
             stamp,
             spec_of("CSR"),
@@ -788,7 +791,11 @@ fn indicator_line(check: &IndicatorCheck, spec: Option<&Spec>) -> String {
     } else {
         Some(check.value)
     };
-    let mut line = format!("- {}", label(&check.indicator));
+    let mut line = if check.method == EvaluationMethod::StampCharging {
+        "- 捣固焦炭强度 CSR".to_string()
+    } else {
+        format!("- {}", label(&check.indicator))
+    };
     if let Some(value) = value {
         let shown = display_value(value, check.judged_value, spec, rule.as_ref());
         line.push_str(&format!(" {shown}"));
@@ -916,6 +923,10 @@ fn status_text(check: &IndicatorCheck, spec: Option<&Spec>) -> String {
         // 不再区分原值是否越过合同数, 所以这里自己看一眼原值.
         // 或有参配煤缺这项数据, 根本判不了.
         EvaluationStatus::Unverified => match spec {
+            // CSR 缺 V/G/Y 和捣固公式域外都返回 Unavailable；域外原因由核心写在 warnings。
+            _ if check.method == EvaluationMethod::Unavailable && check.indicator == "CSR" => {
+                "无法判定 (捣固公式没有有效估值)".into()
+            }
             _ if check.method == EvaluationMethod::Unavailable => {
                 "无法判定 (有参配煤缺这项数据)".into()
             }
@@ -1239,7 +1250,6 @@ mod tests {
                 shovel_tons: None,
             },
             benchmarks: Vec::new(),
-            rank_k: None,
             coal_prices: None,
             market: None,
             today: "2026-11-14".parse().unwrap(),
@@ -1876,7 +1886,32 @@ mod tests {
     }
 
     #[test]
-    fn test_stamp_csr_is_explained() {
+    fn test_out_of_domain_stamp_csr_keeps_reason() {
+        let built = fabricated(json!([{"indicator":"CSR", "direction":"Lower", "min":67}]));
+        let result = json!({"ok":true, "recipe":{}, "warnings":["捣固 CSR 超出公式适用范围，不能据此判定强度"],
+            "indicator_check":[{"indicator":"CSR","label_zh":"焦炭强度","value":0.0,"binding":false,
+                                "status":"Unverified","method":"Unavailable"}]});
+        let text = format_result(&built, &typed_result(&result));
+        assert!(text.contains("无法判定 (捣固公式没有有效估值)"), "{text}");
+        assert!(text.contains("超出公式适用范围"), "{text}");
+        assert!(!text.contains("缺这项数据"), "{text}");
+    }
+
+    #[test]
+    fn test_stamp_csr_shown_once_and_judged() {
+        let built = fabricated(json!([{"indicator": "CSR", "direction": "Lower", "min": 67.0}]));
+        let result = json!({"ok": true, "recipe": {}, "warnings": [], "csr_stamp_estimate": 66.4,
+            "indicator_check": [check("CSR", 66.4, 66.4, "Fail", "StampCharging")]});
+        let text = format_result(&built, &typed_result(&result));
+        assert!(
+            text.contains("捣固焦炭强度 CSR 66.40 (合同 ≥67): 不达标"),
+            "{text}"
+        );
+        assert_eq!(text.matches("捣固").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn test_legacy_stamp_csr_is_explained() {
         let built = fabricated(json!([{"indicator": "CSR", "direction": "Lower", "min": 68.0}]));
         let result = json!({"ok": true, "recipe": {}, "warnings": [],
             "csr_stamp_estimate": 62.3,

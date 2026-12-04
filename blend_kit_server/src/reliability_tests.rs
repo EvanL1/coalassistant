@@ -359,7 +359,6 @@ async fn test_mcp_market_skips_the_solver_but_quote_blend_waits() {
             shovel_tons: None,
         },
         benchmarks: Vec::new(),
-        rank_k: None,
         coal_prices: None,
         market: Some(vec![json!({
             "code": "X", "type_name": "肥煤", "name": "肥煤指数",
@@ -459,7 +458,6 @@ fn quote_context() -> mcp::Context {
             json!({"name": "焦煤基准", "coal_type": "焦煤", "props": {"S": 1.3},
                                 "price": 2050.0, "date": "2026-10-10"}),
         ],
-        rank_k: None,
         coal_prices: None,
         market: None,
         today: "2026-11-14".parse().unwrap(),

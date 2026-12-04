@@ -461,7 +461,7 @@ function SpecRow({
   onBlurField: (field: NumberField) => void;
   isLast: boolean;
 }) {
-  const label = INDICATOR_LABEL[spec.indicator] || spec.indicator;
+  const label = spec.indicator === "CSR" ? "捣固焦炭强度 CSR" : INDICATOR_LABEL[spec.indicator] || spec.indicator;
   const isPriced = spec.enforcement === "Priced";
   // 上限型超了才扣, 下限型不达标才扣 —— 说反了用户会照着反的方向填合同.
   const offSpec = offSpecWord(spec.direction);

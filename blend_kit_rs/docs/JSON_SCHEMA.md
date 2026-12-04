@@ -44,11 +44,12 @@ JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
   岩相不套用此旧规则。例如 S 上限 2.5 时，2.5999 可截断判定为 2.5，
   2.6000 不可通过。
 
-### 八项指标都是线性加权
+### 混合指标与捣固强度
 
-八项指标（含 G、CSR、岩相）都按配比线性加权。硫、灰、水分可精确复算，标 `Linear`；
-其余是线性估算，标 `ProvisionalLinear`，状态为 `Unverified`。求解不接收训练样本，
-也没有校正模型；实测 CSR 的回归只在后台看样本进度，不进配方。
+硫、灰、水分按配比加权，标 `Linear`。挥发分、粘结、胶质层厚度和岩相的加权估算标 `ProvisionalLinear`。
+配方强度基于混合 V/G/Y，通过捣固公式估算，标 `StampCharging`。求解使用同一模型执行合同。
+`coals[].props.CSR` 保留单煤记录，供估价和单煤采购条款使用。历史结果保留当时的计算方法。
+合同按 CSR 阶梯扣款时，求解器按实际捣固估值计算扣款，成本收敛容差为每吨 0.00001 元。边际配煤价值按最优配方处的切线估算，成本复核一致时提供。价格稳健性沿用同一套候选煤筛选规则。
 
 ## 响应：`BlendResult`
 
@@ -60,9 +61,9 @@ JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
 
 `indicator_check` 对每项给出：
 
-- `value`：按配比加权的混合值；
+- `value`：配合煤的计算值；
 - `judged_value`：按合同截断/四舍五入后的判定值；
-- `method`：`Linear`、`ProvisionalLinear` 或 `Unavailable`（算不出）；`status` 见下；
+- `method`：`Linear`、`ProvisionalLinear`、`StampCharging` 或 `Unavailable`（算不出）；`status` 见下；
 - `proxy_value`、`evaluated_value`：与 `value` 是同一个量，为兼容保留；
 - `uncertainty`、`model`：恒为 `null`，为兼容保留。
 

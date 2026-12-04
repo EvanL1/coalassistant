@@ -1,11 +1,11 @@
-//! 焦炭 CSR 的两样东西, 都不进求解:
+//! 焦炭实测 CSR 回归与合同捣固 CSR 估算。
 //!
 //! - **实测 CSR 的回归拟合** ([`CsrPredictor::fit`]): 用历史配煤的
 //!   [六项混合指标, 实测 CSR] 做最小二乘,
 //!   `CSR = β₀ + β_S·S + β_A·A + β_V·V + β_G·G + β_Y·Y + β_M·M`.
 //!   只给后台的「CSR 模型」状态页看样本进度与拟合优度; 拟合出来的系数不参与配方.
 //! - **捣固炼焦的 CSR 估算** ([`csr_stamp_charging`]): 由配合煤的挥发 / G / Y 按经验式算,
-//!   每次求解都附在结果里 (`BlendResult.csr_stamp_estimate`), 只展示.
+//!   用于合同约束与验算。
 
 use serde::{Deserialize, Serialize};
 
@@ -224,7 +224,31 @@ pub fn mineral_catalysis_index(ad: f64, vdaf: f64, ash: &AshComposition) -> f64 
     100.0 * ad * basic / ((100.0 - vd) * acidic)
 }
 
-/// 捣固炼焦的焦炭 CSR 估算 —— 与按单煤 CSR 线性加权并列展示的第二个估计, 不进 LP.
+// 将 -0.032 M40² + 6.336 M40 − 241.18 写成顶点式，求值和反解合同界共用系数。
+pub(crate) const STAMP_CURVATURE: f64 = 0.032;
+pub(crate) const STAMP_PEAK_M40: f64 = 99.0;
+pub(crate) const STAMP_PEAK_CSR: f64 = 72.452;
+
+/// ρ = 1.0 t/m³，密度项 50ρ − 50 为零。
+pub(crate) fn stamp_m40(vdaf: f64, g: f64, y: f64) -> f64 {
+    87.5 - 1.14 * vdaf + 0.036 * g + 1.13 * y
+}
+
+pub(crate) fn stamp_csr(m40: f64) -> f64 {
+    STAMP_PEAK_CSR - STAMP_CURVATURE * (m40 - STAMP_PEAK_M40).powi(2)
+}
+
+/// 模型有效的上升支，调用方先处理不在 0..=峰值内的合同界。
+pub(crate) fn stamp_m40_for_csr(csr: f64) -> f64 {
+    STAMP_PEAK_M40 - ((STAMP_PEAK_CSR - csr) / STAMP_CURVATURE).sqrt()
+}
+
+pub(crate) fn valid_stamp_m40(m40: f64) -> bool {
+    // 顶点和零点处给浮点算术留少量舍入空间。
+    ((stamp_m40_for_csr(0.0) - 1e-10)..=(STAMP_PEAK_M40 + 1e-10)).contains(&m40)
+}
+
+/// 捣固炼焦的焦炭 CSR 估算 —— 合同用捣固估算，按配合煤的挥发分、G、Y 计算。
 ///
 /// 以山西柳林煤为基准标定:
 ///
@@ -244,12 +268,8 @@ pub fn mineral_catalysis_index(ad: f64, vdaf: f64, ash: &AshComposition) -> f64 
 /// 唯一的实测对照: 配方 2:4:3:2, 配合煤实测 Vdaf 22.14 / G 87 / Y 20, 焦炭实测
 /// CSR 70; 本式 (不修正 MCI) 68.6, 线性加权 62.8。一个样本, 只是合理性检查。
 pub fn csr_stamp_charging(vdaf: f64, g: f64, y: f64, mci: Option<f64>) -> f64 {
-    const BULK_DENSITY: f64 = 1.0;
-    const MCI_BASELINE: f64 = 1.0;
-    const MCI_SLOPE: f64 = 5.7;
-    let m40 = -1.14 * vdaf + 0.036 * g + 1.13 * y + 87.5 + 50.0 * BULK_DENSITY - 50.0;
-    let correction = mci.map_or(0.0, |mci| (mci - MCI_BASELINE) * MCI_SLOPE);
-    -0.032 * m40 * m40 + 6.336 * m40 - 241.18 - correction
+    let correction = mci.map_or(0.0, |mci| (mci - 1.0) * 5.7);
+    stamp_csr(stamp_m40(vdaf, g, y)) - correction
 }
 
 /// [`csr_stamp_charging`] 加上适用范围检查: 外推出 0~100 以外的 CSR 是公式失效, 不是
@@ -257,8 +277,8 @@ pub fn csr_stamp_charging(vdaf: f64, g: f64, y: f64, mci: Option<f64>) -> f64 {
 /// 时二次式为负).
 pub fn csr_stamp_in_domain(vdaf: f64, g: f64, y: f64, mci: Option<f64>) -> Result<f64, String> {
     let estimate = csr_stamp_charging(vdaf, g, y, mci);
-    if estimate.is_finite() && (0.0..=100.0).contains(&estimate) {
-        return Ok(estimate);
+    if valid_stamp_m40(stamp_m40(vdaf, g, y)) && (-1e-9..=100.0).contains(&estimate) {
+        return Ok(estimate.max(0.0));
     }
     Err(format!(
         "捣固 CSR 估算超出公式适用范围 (配合煤挥发 {vdaf:.2} / G {g:.1} / Y {y:.1} 外推得 \

@@ -5,7 +5,7 @@
     clippy::panic,
     clippy::float_cmp
 )]
-//! 捣固炼焦 CSR 估算 (ρ=1.0, 不含 MCI 项): 只展示, 不参与求解.
+//! 捣固炼焦 CSR 估算 (ρ=1.0, 不含 MCI 项): 用于求解与验算。
 
 use blend_kit::*;
 use std::collections::BTreeMap;
@@ -82,9 +82,9 @@ fn test_result_carries_estimate_from_its_own_blend_indicators() {
     assert!((got - expected).abs() < 1e-9);
 }
 
-/// 只展示: 加了估算后求解结果 (配方与成本) 不变 —— 它不进 LP.
+/// 合同未约束强度时仍按最低成本配煤，并输出强度估算。
 #[test]
-fn test_estimate_does_not_change_the_optimum() {
+fn test_unconstrained_strength_does_not_change_the_optimum() {
     let result = solve(&request(coals(), None));
     assert!(result.ok);
     assert!(result.csr_stamp_estimate.is_some());
@@ -100,7 +100,9 @@ fn test_estimate_does_not_change_the_optimum() {
 #[test]
 fn test_no_estimate_when_an_input_is_missing() {
     let mut pool = coals();
-    pool[0].props.remove("Y");
+    for coal in &mut pool {
+        coal.props.remove("Y");
+    }
     let result = solve(&request(pool, None));
     assert!(result.ok);
     assert_eq!(result.csr_stamp_estimate, None, "缺 Y 就不编一个数");
@@ -183,4 +185,40 @@ fn test_estimate_inside_domain_has_no_warning() {
     assert!(result.ok);
     assert!(result.csr_stamp_estimate.is_some());
     assert!(result.warnings.iter().all(|w| !w.contains("捣固")));
+}
+
+/// 苏村/背沟实务配比：单煤录入 CSR 加权为 64.96，捣固公式为 68.146。
+/// 放入一款更便宜、单煤强度登记很高的弱煤，合同仍须按实际捣固值约束。
+#[test]
+fn contract_solve_and_replay_use_stamp_strength() {
+    let coals = vec![
+        coal_from_tuple(
+            "苏村",
+            (1.2, 9.5, 19.0, 78.0, 15.0, 0.1, 68.0, 6.0, 2015.0, 0.0),
+        ),
+        coal_from_tuple(
+            "背沟",
+            (1.3, 12.0, 22.0, 85.0, 22.0, 0.1, 60.0, 10.0, 1971.0, 0.0),
+        ),
+        coal_from_tuple(
+            "弱煤",
+            (0.8, 9.0, 35.0, 70.0, 12.0, 0.1, 90.0, 8.0, 1000.0, 0.0),
+        ),
+    ];
+    let mut req = request(coals, None);
+    req.specs = vec![Spec::lower("CSR", 67.0)];
+    let optimum = solve(&req);
+    assert!(optimum.ok, "{:?}", optimum.reason);
+    assert!(value_of(&optimum, "CSR") >= 67.0 - 1e-6);
+    req.fixed_ratios = Some(optimum.recipe.clone());
+    assert!((value_of(&solve(&req), "CSR") - value_of(&optimum, "CSR")).abs() < 1e-5);
+    req.fixed_ratios = Some(
+        [("苏村".into(), 62.0), ("背沟".into(), 38.0)]
+            .into_iter()
+            .collect(),
+    );
+    let check = solve(&req);
+    let expected = 68.14605030394887;
+    assert!((value_of(&check, "CSR") - expected).abs() < 1e-8);
+    assert_eq!(check.csr_stamp_estimate, Some(value_of(&check, "CSR")));
 }

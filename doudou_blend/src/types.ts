@@ -6,6 +6,7 @@ export type Enforcement = "Hard" | "Soft" | "Advisory" | "Priced";
 export type EvaluationMethod =
   | "Linear"
   | "ProvisionalLinear"
+  | "StampCharging"
   | "AffineCalibration"
   | "Histogram"
   | "Moments"
@@ -133,7 +134,7 @@ export interface BlendRequest {
   truncate_decimal?: boolean;
   /** 验算模式: 煤名 → 份数 (按总和归一). 给了就不求最优, 直接按此配比出结果. */
   fixed_ratios?: Record<string, number> | null;
-  /** 煤阶交互罚项 (配煤不相容). 不传或 k = 0 = 不启用. */
+  /** 旧请求的煤阶交互罚项。捣固 CSR 固定采用配合煤挥发分、G 和 Y。 */
   rank_interaction?: RankInteraction | null;
   /** 价格因子 (按质量估应值价). 默认只评估; estimate_unpriced 时无报价的煤按估算价进 LP. */
   price_factor?: PriceFactor | null;
@@ -552,11 +553,11 @@ export interface BlendResult {
   /** 以下字段由混合质量引擎写入；旧历史结果可能缺失. */
   quality_status?: QualityStatus;
   evaluation_iterations?: number;
-  /** 捣固炼焦 CSR 估算 (由体检里的挥发/G/Y 算出); 只展示, 不参与求解. */
+  /** 捣固 CSR 估算。旧结果可含参考值；合同判定值和算法记录在 indicator_check。 */
   csr_stamp_estimate?: number | null;
-  /** 启用煤阶交互时: 本配方的煤阶方差 D (%²). */
+  /** 旧结果启用煤阶交互时: 本配方的煤阶方差 D (%²). */
   rank_variance?: number | null;
-  /** 启用煤阶交互时: CSR 因此扣掉的点数 k·D (体检里的 CSR 已扣过). */
+  /** 旧结果启用煤阶交互时: CSR 因此扣掉的点数 k·D (体检里的 CSR 已扣过). */
   csr_interaction_penalty?: number | null;
   /** 按整铲配时, 为凑成整铲留余量重配而比不凑整的配方多花的成本 (元/吨); 没走这一步时缺失. */
   shovel_extra_cost?: number | null;

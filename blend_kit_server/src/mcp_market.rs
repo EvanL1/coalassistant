@@ -150,7 +150,6 @@ mod tests {
                 shovel_tons: None,
             },
             benchmarks: Vec::new(),
-            rank_k: None,
             coal_prices: None,
             market: None,
             today: "2026-11-14".parse().unwrap(),

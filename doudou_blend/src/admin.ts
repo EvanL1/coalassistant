@@ -1,5 +1,5 @@
 /**
- * 后台数据层: 配煤参数 / 煤阶 k 校准 / CSR 回归模型 / 煤库覆盖层.
+ * 后台数据层: CSR 回归模型 / 煤库覆盖层.
  *
  * 全部走同源 Cookie 会话, 服务端按管理员角色鉴权 (非管理员 403).
  * API 密钥的增删查在 apiKeys.ts, 这里不重复.
@@ -8,32 +8,6 @@
 import type { QuoteComparisonResponse } from "./types";
 import { apiJson } from "./http";
 import { invalidateMaster } from "./master_loader";
-
-export interface AdminSettings {
-  /** 煤阶交互罚项系数; null 或 0 = 不启用. 设置后服务端对所有求解自动生效. */
-  rank_interaction_k: number | null;
-}
-
-export interface CalibrationPoint {
-  id: string;
-  occurred_at: string;
-  base_csr: number;
-  measured_csr: number;
-  rank_variance: number;
-}
-
-export interface Calibration {
-  n: number;
-  skipped: number;
-  k: number | null;
-  intercept: number | null;
-  k_std_error: number | null;
-  d_min: number | null;
-  d_max: number | null;
-  recommended: boolean;
-  reason: string;
-  points: CalibrationPoint[];
-}
 
 export interface CsrModelStatus {
   samples: number;
@@ -83,29 +57,6 @@ async function writeMaster(path: string, init: RequestInit): Promise<void> {
   } finally {
     invalidateMaster();
   }
-}
-
-export async function getSettings(): Promise<AdminSettings> {
-  const result = await apiJson<{ settings: AdminSettings }>("/api/admin/settings", {
-    cache: "no-store",
-  });
-  return result.settings;
-}
-
-export async function setRankInteractionK(k: number | null): Promise<AdminSettings> {
-  const result = await apiJson<{ settings: AdminSettings }>("/api/admin/settings", {
-    method: "PUT",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ rank_interaction_k: k }),
-  });
-  return result.settings;
-}
-
-export async function getCalibration(): Promise<Calibration> {
-  const result = await apiJson<{ calibration: Calibration }>("/api/admin/calibration", {
-    cache: "no-store",
-  });
-  return result.calibration;
 }
 
 export async function getCsrModel(): Promise<CsrModelStatus> {

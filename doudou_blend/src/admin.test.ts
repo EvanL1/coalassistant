@@ -4,11 +4,8 @@ import {
   fetchQuoteComparison,
   deleteQuote,
   deleteOverride,
-  getCalibration,
   getCsrModel,
-  getSettings,
   listOverrides,
-  setRankInteractionK,
 } from "./admin";
 
 const masterLoader = vi.hoisted(() => ({ invalidateMaster: vi.fn() }));
@@ -51,30 +48,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("后台设置", () => {
-  it("读取设置走同源 Cookie, 不缓存", async () => {
-    vi.mocked(fetch).mockResolvedValue(
-      jsonResponse({ ok: true, settings: { rank_interaction_k: 12.5 } }),
-    );
+describe("CSR 回归模型状态", () => {
+  it("读取模型样本量和拟合状态", async () => {
+    const model = { samples: 4, required: 30, ready: false, r_squared: null };
+    vi.mocked(fetch).mockResolvedValue(jsonResponse({ ok: true, model }));
 
-    await expect(getSettings()).resolves.toEqual({ rank_interaction_k: 12.5 });
-    expect(fetch).toHaveBeenCalledWith("/api/admin/settings", {
+    await expect(getCsrModel()).resolves.toEqual(model);
+    expect(fetch).toHaveBeenCalledWith("/api/admin/csr-model", {
       credentials: "same-origin",
       cache: "no-store",
-    });
-  });
-
-  it("关闭 k 时发送 null 而不是省略字段", async () => {
-    vi.mocked(fetch).mockResolvedValue(
-      jsonResponse({ ok: true, settings: { rank_interaction_k: null } }),
-    );
-
-    await expect(setRankInteractionK(null)).resolves.toEqual({ rank_interaction_k: null });
-    expect(fetch).toHaveBeenCalledWith("/api/admin/settings", {
-      credentials: "same-origin",
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: '{"rank_interaction_k":null}',
     });
   });
 
@@ -82,45 +64,7 @@ describe("后台设置", () => {
     vi.mocked(fetch).mockResolvedValue(
       jsonResponse({ ok: false, reason: "需要管理员权限" }, 403),
     );
-
-    await expect(getSettings()).rejects.toThrow("需要管理员权限");
-  });
-});
-
-describe("校准与模型状态", () => {
-  it("解包 calibration 与 model", async () => {
-    const calibration = {
-      n: 3,
-      skipped: 1,
-      k: 10,
-      intercept: 0.5,
-      k_std_error: 2,
-      d_min: 0.1,
-      d_max: 0.4,
-      recommended: true,
-      reason: "ok",
-      points: [],
-    };
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(jsonResponse({ ok: true, calibration }))
-      .mockResolvedValueOnce(
-        jsonResponse({
-          ok: true,
-          model: { samples: 4, required: 30, ready: false, r_squared: null },
-        }),
-      );
-
-    await expect(getCalibration()).resolves.toEqual(calibration);
-    await expect(getCsrModel()).resolves.toEqual({
-      samples: 4,
-      required: 30,
-      ready: false,
-      r_squared: null,
-    });
-    expect(vi.mocked(fetch).mock.calls.map((c) => c[0])).toEqual([
-      "/api/admin/calibration",
-      "/api/admin/csr-model",
-    ]);
+    await expect(getCsrModel()).rejects.toThrow("需要管理员权限");
   });
 });
 

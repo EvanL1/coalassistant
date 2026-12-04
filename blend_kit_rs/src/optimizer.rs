@@ -1,10 +1,12 @@
 //! 配煤求解器.
 //!
-//! Clarabel LP 给出最低成本配方. 八项指标都按配比线性加权 (`quality::formula_for`),
-//! 解出后逐项按合同的判定规则体检.
+//! 合同与验算共用指标公式。捣固 CSR 合同界反解为 M40 线性约束，其余指标按配比加权。
+
+mod stamp_pricing;
 
 use crate::model::*;
 use crate::penalty::{cif_eff, cif_eff_or_quoted, clauses_missing_assay, tiered_amount};
+use crate::predict::{stamp_m40_for_csr, valid_stamp_m40, STAMP_PEAK_M40};
 use crate::quality::{
     accept_slack, acceptance_rule, check_value, executed_lower, executed_upper, formula_for,
     grid_ceil, grid_floor, judging_allowance, quantum, validate_request, MetricFormula,
@@ -133,21 +135,6 @@ pub fn solve(request: &BlendRequest) -> BlendResult {
 /// "合同改成这个数到底解不解得出来", 但自己不能再触发诊断 —— 否则诊断里试解、
 /// 试解里又诊断, 一层套一层.
 fn solve_internal(request: &BlendRequest, diagnose: bool) -> BlendResult {
-    if request.rank_interaction.is_some() {
-        return crate::rank_interaction::solve(request, |plain, csr_shift, inner_diagnose| {
-            solve_core(plain, diagnose && inner_diagnose, csr_shift)
-        });
-    }
-    solve_core(request, diagnose, None)
-}
-
-/// `csr_shift`: 煤名 → 该煤 CSR 在公式里要扣的点数 (煤阶交互的线性化). 只改 CSR 公式,
-/// 不改煤的 props —— 输入校验、采购条款扣款与拒收线读的仍是煤的真实化验值.
-fn solve_core(
-    request: &BlendRequest,
-    diagnose: bool,
-    csr_shift: Option<&HashMap<String, f64>>,
-) -> BlendResult {
     if let Err(reason) = validate_request(request) {
         return BlendResult::infeasible(&reason, Vec::new());
     }
@@ -168,7 +155,14 @@ fn solve_core(
     let required: BTreeSet<String> = active_specs
         .iter()
         .filter(|spec| matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced))
-        .map(|spec| spec.indicator.clone())
+        .flat_map(|spec| {
+            if spec.indicator == "CSR" {
+                vec!["V", "G", "Y"]
+            } else {
+                vec![spec.indicator.as_str()]
+            }
+        })
+        .map(str::to_owned)
         .collect();
 
     let mut kept = Vec::new();
@@ -233,12 +227,7 @@ fn solve_core(
         .filter(|coal| required.iter().all(|indicator| coal.has(indicator)))
         .collect();
 
-    let mut formulas = build_formulas(&kept);
-    if let (Some(shift), Some(csr)) = (csr_shift, formulas.get_mut("CSR")) {
-        for (index, coal) in kept.iter().enumerate() {
-            csr.numerators[index] -= shift.get(&coal.name).copied().unwrap_or(0.0);
-        }
-    }
+    let formulas = build_formulas(&kept);
     if let Some(spec) = active_specs
         .iter()
         .find(|spec| {
@@ -264,6 +253,16 @@ fn solve_core(
     ) {
         Ok(result) => result,
         Err(failure) => {
+            if matches!(failure, LpFailure::Infeasible)
+                && stamp_domain_excludes_pool(&kept, &active_specs, request, &formulas)
+            {
+                let mut failed = BlendResult::infeasible(
+                    "满足其余合同指标的配方均超出捣固 CSR 公式适用范围，无法判定强度",
+                    warnings,
+                );
+                failed.undetermined = true;
+                return failed;
+            }
             // 求解器没收敛时"LP 无解"未经证实, 但诊断只收"子问题最优值确实越过 LP 界"
             // 的项, 可行时自然落空; 真不可行时它正好指出卡在哪.
             let bounds = if diagnose {
@@ -282,7 +281,41 @@ fn solve_core(
     }
 }
 
-/// 各指标的线性公式 (按配比加权). 煤池里有煤缺某项指标时, 那一项没有公式.
+/// 其余合同可解，但加入公式适用域（仍不约束 CSR 数值）即不可行时，不能据此外推强度。
+fn stamp_domain_excludes_pool(
+    coals: &[&Coal],
+    specs: &[&Spec],
+    request: &BlendRequest,
+    formulas: &HashMap<String, MetricFormula>,
+) -> bool {
+    let Some(stamp_index) = specs.iter().position(|spec| {
+        spec.indicator == "CSR"
+            && matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced)
+    }) else {
+        return false;
+    };
+    let Some(formula) = formulas.get("CSR") else {
+        return false;
+    };
+    if formula.numerators.iter().all(|m40| valid_stamp_m40(*m40)) {
+        return false;
+    }
+    let Some((domain, _)) = build_lp(coals, specs, request, formulas, Some(stamp_index)) else {
+        return false;
+    };
+    if !matches!(domain.solve(), Err(LpFailure::Infeasible)) {
+        return false;
+    }
+    let others: Vec<_> = specs
+        .iter()
+        .copied()
+        .filter(|s| s.indicator != "CSR")
+        .collect();
+    build_lp(coals, &others, request, formulas, None)
+        .is_some_and(|(problem, _)| problem.solve().is_ok())
+}
+
+/// 合同模型：每一列均需该指标的所有输入。
 fn build_formulas(coals: &[&Coal]) -> HashMap<String, MetricFormula> {
     let mut formulas = HashMap::new();
     for indicator in INDICATORS {
@@ -362,11 +395,7 @@ fn append_priced_blocks(
             Direction::Range => return None,
         };
         let row_for = |target: f64| -> Option<(Vec<f64>, f64)> {
-            let (mut row, bound) = match spec.direction {
-                Direction::Upper => formula.upper_constraint(target),
-                Direction::Lower => formula.lower_constraint(target),
-                Direction::Range => return None,
-            };
+            let (mut row, bound) = formula.contract_row(spec.direction, target)?;
             // 补宽到总列数: build_csc 会零填充短行, 少补不会报错, 只会静默失真.
             row.resize(total_columns, 0.0);
             Some((row, bound))
@@ -374,13 +403,15 @@ fn append_priced_blocks(
 
         // 吸收行与悬崖行只差档位列上那一串 -1: 有 -1 才能"花钱买超标",
         // 没有 -1 就是无人承接的硬墙. 这一处差异即"可计价"与"拒收"的全部分界.
-        let (mut row, bound) = row_for(limit)?;
-        for index in 0..block.rates.len() {
-            row[block.offset + index] = -1.0;
+        if formula.method != EvaluationMethod::StampCharging {
+            let (mut row, bound) = row_for(limit)?;
+            for index in 0..block.rates.len() {
+                row[block.offset + index] = -1.0;
+            }
+            inequalities.push(row);
+            bounds.push(bound);
         }
-        inequalities.push(row);
-        bounds.push(bound);
-
+        // 捣固计价由 stamp_pricing 在 M40 子区间建立吸收行。
         // 档宽行: 末档无上限, 不生成.
         for (index, tier) in penalty.tiers.iter().enumerate() {
             if let Some(width) = tier.width {
@@ -541,22 +572,12 @@ fn relax_target(
 
 /// 逐项诊断里的放宽建议, 按用户实际走的那条流程再兑现一遍.
 ///
-/// 诊断与 [`relax_target`] 的逐档试解都发生在最里层: 那里的请求已经被拿掉了煤阶交互
-/// ([`crate::rank_interaction::solve`] 先不计交互解一遍), 也不按整铲配 (整铲的分支定界
-/// 套在外面)。所以 "改成这个数就能解出" 只对那个简化问题成立 —— 计入煤阶交互后 CSR 更低,
-/// 凑成整铲后还可能顶破别的项, 照着建议改完重新求解仍然没有配方。
-///
-/// 这里在最外层把每条建议放回完整流程真解一次; 解不出就往外找, 找到真能解出的最小一档
-/// 才给, 找不到就给 None。两样都没开的请求, 里层试解走的已经是完整流程, 不重复验。
+/// 整铲配煤还要按完整流程试解一次。
 fn confirm_relax_targets(request: &BlendRequest, result: &mut BlendResult) {
-    let rank_interaction = request
-        .rank_interaction
-        .as_ref()
-        .is_some_and(|setting| setting.k > 0.0);
-    if result.ok || !(rank_interaction || request.shovel_tons.is_some()) {
+    if result.ok || request.shovel_tons.is_none() {
         return;
     }
-    // 每次试解都是一遍完整流程 (整铲的分支定界套煤阶交互的换中心), 线上规模的煤池一次要几十
+    // 每次试解都走整铲配煤的完整流程, 线上规模的煤池一次要几十
     // 毫秒。给整个请求一个试解次数的总预算: 用完了剩下的建议就说给不出。按次数而不按时间限,
     // 是因为同一个请求的输出不能随机器快慢变。
     let budget = std::cell::Cell::new(RELAX_CONFIRM_BUDGET);
@@ -586,7 +607,7 @@ const RELAX_CONFIRM_BUDGET: u32 = 48;
 const RELAX_WIDEN_MIN_CELLS: f64 = 256.0;
 
 /// 往外找放宽档位至少探多远 (占建议数自身量级的比例)。只按格数算的话, 小数位细的项探不了
-/// 多远 (三位小数的 256 格只有 0.256), 而煤阶交互一扣就是好几点 CSR。
+/// 多远 (三位小数的 256 格只有 0.256)。
 const RELAX_WIDEN_REACH: f64 = 0.2;
 
 /// 按原值判定的项没有格子: 往外找时按合同上常见的写法, 0.01 一步.
@@ -722,25 +743,26 @@ fn build_lp(
         .map(|(_, spec)| *spec)
         .collect();
 
+    // 诊断放宽 CSR 时也保留公式适用域，防止把上升支以外的配方当作可达极值。
+    if specs.iter().any(|s| {
+        s.indicator == "CSR" && matches!(s.enforcement, Enforcement::Hard | Enforcement::Priced)
+    }) {
+        let formula = formulas.get("CSR")?;
+        for (row, bound) in [
+            formula.lower_constraint(stamp_m40_for_csr(0.0)),
+            formula.upper_constraint(STAMP_PEAK_M40),
+        ] {
+            inequalities.push(row);
+            bounds.push(bound);
+        }
+    }
     for spec in bounded
         .iter()
         .filter(|spec| spec.enforcement == Enforcement::Hard)
     {
         let formula = formulas.get(&spec.indicator)?;
         for (direction, _, limit) in enforced_bounds(spec, request) {
-            let (row, bound) = match direction {
-                Direction::Upper => formula.upper_constraint(limit),
-                Direction::Lower => formula.lower_constraint(limit),
-                Direction::Range => {
-                    // enforced_bounds 只产出 Upper/Lower 两向, Range 在那里就拆开了.
-                    // 不 panic: 本 crate 的 release profile 是 panic = "abort",
-                    // `blend` 命令行会整个进程中止.
-                    // (server 按它自己的 profile 编, 是 panic = "unwind", 求解跑在
-                    // 阻塞线程里, 那里 panic 只失败这一次请求.)
-                    debug_assert!(false, "enforced_bounds 不该产出 Range");
-                    return None;
-                }
-            };
+            let (row, bound) = formula.contract_row(direction, limit)?;
             inequalities.push(row);
             bounds.push(bound);
         }
@@ -860,13 +882,28 @@ fn solve_once(
     let count = coals.len();
     let (problem, blocks) =
         build_lp(coals, specs, request, formulas, None).ok_or(LpFailure::Infeasible)?;
-    let (solution, objective, tightened) = problem.solve()?;
+    let stamp_block = blocks.iter().find(|block| block.indicator == "CSR");
+    let (solution, objective, tightened) = if let Some(block) = stamp_block {
+        let spec = specs
+            .iter()
+            .find(|s| s.indicator == "CSR")
+            .ok_or(LpFailure::Infeasible)?;
+        stamp_pricing::solve(
+            &problem,
+            block,
+            spec,
+            &formulas["CSR"],
+            request.truncate_decimal,
+        )?
+    } else {
+        problem.solve()?
+    };
     let ratios = solution[..count].to_vec();
     // 输出配方的占比门槛: 截掉零头会让配方判不达标时, 把达标所需的零头煤留在配方里.
     // 收紧重解挤出来的解连完整的都判不达标, 就不算解出; 首次求解的照旧走下面的 Hard 复核.
     let grain = match output_grain(specs, request, formulas, &ratios) {
         Some(grain) => grain,
-        None if tightened => {
+        None if tightened || stamp_block.is_some() => {
             return Err(LpFailure::Numerical("解按输出配方复核不达标".into()));
         }
         None => OUTPUT_RATIO_TOLERANCE,
@@ -890,7 +927,8 @@ fn solve_once(
         .filter(|spec| spec.enforcement == Enforcement::Hard)
         .filter(|spec| {
             result.indicator_check.iter().any(|check| {
-                check.indicator == spec.indicator && check.status == EvaluationStatus::Fail
+                check.indicator == spec.indicator
+                    && (check.status == EvaluationStatus::Fail || check.evaluated_value.is_none())
             })
         })
         .map(|spec| label_zh(&spec.indicator).to_string())
@@ -901,7 +939,8 @@ fn solve_once(
     // 配煤价值给煤价对比卡与价格稳健性 (挑离入选最近的煤) 用; 两者都不要时不多解一次 LP,
     // 结果与以前逐字节一致.
     if request.price_factor.is_some() || request.price_robustness.is_some() {
-        result.blend_values = blend_values(specs, request, coals, extras, formulas, objective);
+        let priced_m40 = stamp_block.map(|_| formulas["CSR"].proxy_value(&ratios));
+        result.blend_values = blend_values(specs, request, coals, extras, objective, priced_m40);
     }
     Ok(result)
 }
@@ -965,7 +1004,7 @@ fn output_recipe_fails(
                 .get(&spec.indicator)
                 .and_then(|formula| formula.evaluate(&recipe))
             else {
-                return false;
+                return true;
             };
             let outcome = check_value(value, Some(spec), request.truncate_decimal, true);
             if outcome.status != EvaluationStatus::Fail {
@@ -1019,8 +1058,7 @@ fn within_reject(spec: &Spec, value: f64, legacy_truncate: bool) -> bool {
 /// `build_lp`, 不另写一套行), 再加 x_extra ≤ 0 把 extra 列钉死在 0: 最优解与本轮完全
 /// 相同, 对偶仍对应本轮配方, 而 extra 列也有了自己的约束系数. 钉死行的对偶不计入.
 ///
-/// 入 LP 煤的列沿用本轮公式 (含煤阶交互对 CSR 的平移); extra 煤不平移 —— 它没进配方,
-/// 平移量本就按配方算, 这里只是近似. 扩展后最优值对不上本轮就整体放弃, 宁缺毋错.
+/// 扩展后复核最优成本。
 ///
 /// 这是**边际**价值 (少量掺入时成立), 买多了约束松开, 每吨价值会下降. 对偶退化时
 /// (如没有约束卡住, 所有煤都等于最便宜那种的价) 对偶解不唯一, 内点法给的是解集中部的一个.
@@ -1029,21 +1067,29 @@ fn blend_values(
     request: &BlendRequest,
     coals: &[&Coal],
     extras: &[&Coal],
-    formulas: &HashMap<String, MetricFormula>,
     objective: f64,
+    priced_m40: Option<f64>,
 ) -> BTreeMap<String, f64> {
     let union: Vec<&Coal> = coals.iter().chain(extras).copied().collect();
-    let mut union_formulas = build_formulas(&union);
+    let union_formulas = build_formulas(&union);
     let count = coals.len();
-    for (indicator, own) in formulas {
-        if let Some(target) = union_formulas.get_mut(indicator) {
-            target.numerators[..count].copy_from_slice(&own.numerators);
-            target.denominators[..count].copy_from_slice(&own.denominators);
-        }
-    }
-    let Some((mut problem, _)) = build_lp(&union, specs, request, &union_formulas, None) else {
+    let Some((mut problem, blocks)) = build_lp(&union, specs, request, &union_formulas, None)
+    else {
         return BTreeMap::new();
     };
+    if let Some(m40) = priced_m40 {
+        let block = blocks.iter().find(|b| b.indicator == "CSR");
+        let limit = specs
+            .iter()
+            .find(|s| s.indicator == "CSR")
+            .and_then(|s| stamp_pricing::price_limit(s, request.truncate_decimal));
+        let (Some(block), Some(formula), Some((sign, limit))) =
+            (block, union_formulas.get("CSR"), limit)
+        else {
+            return BTreeMap::new();
+        };
+        stamp_pricing::append_price_row(&mut problem, block, formula, sign, limit, m40, m40);
+    }
     let priced_rows = problem.a_ub.len();
     for column in count..union.len() {
         let mut row = vec![0.0; problem.n];
@@ -1176,9 +1222,10 @@ fn assemble_result(
     let used_coals: Vec<&Coal> = used.iter().map(|(coal, _)| *coal).collect();
     let used_sum: f64 = used.iter().map(|(_, ratio)| ratio).sum();
     let used_ratios: Vec<f64> = used.iter().map(|(_, ratio)| ratio / used_sum).collect();
-    let used_formulas = if specs
-        .iter()
-        .any(|spec| !formulas.contains_key(&spec.indicator))
+    let used_formulas = if !formulas.contains_key("CSR")
+        || specs
+            .iter()
+            .any(|spec| !formulas.contains_key(&spec.indicator))
     {
         build_formulas(&used_coals)
     } else {
@@ -1191,33 +1238,26 @@ fn assemble_result(
             .iter()
             .find(|spec| spec.indicator == indicator)
             .copied();
-        let (formula, coals, ratios) = match (formulas.get(indicator), spec) {
-            (Some(formula), _) => (Some(formula), coals, ratios),
-            (None, Some(_)) => (
-                used_formulas.get(indicator),
-                used_coals.as_slice(),
-                used_ratios.as_slice(),
-            ),
+        let (formula, ratios) = match (formulas.get(indicator), spec) {
+            (Some(formula), _) => (Some(formula), ratios),
+            (None, Some(_)) => (used_formulas.get(indicator), used_ratios.as_slice()),
+            (None, None) if indicator == "CSR" => {
+                (used_formulas.get(indicator), used_ratios.as_slice())
+            }
             (None, None) => continue,
         };
-        let Some(formula) = formula else {
-            if let Some(spec) = spec {
-                let proxy_coefficients = coals
-                    .iter()
-                    .map(|coal| coal.get(indicator))
-                    .collect::<Option<Vec<_>>>();
-                let proxy = proxy_coefficients
-                    .as_deref()
-                    .map(|values| values.iter().zip(ratios).map(|(a, b)| a * b).sum());
+        let evaluated = formula.and_then(|f| f.evaluate(ratios));
+        let (Some(formula), Some(evaluated)) = (formula, evaluated) else {
+            if spec.is_some() || formula.is_some() {
                 indicator_check.push(IndicatorCheck {
                     indicator: indicator.into(),
                     label_zh: label_zh(indicator).into(),
-                    value: proxy.unwrap_or(0.0),
-                    min: spec.min,
-                    max: spec.max,
+                    value: 0.0,
+                    min: spec.and_then(|s| s.min),
+                    max: spec.and_then(|s| s.max),
                     slack: None,
                     binding: false,
-                    proxy_value: proxy,
+                    proxy_value: None,
                     evaluated_value: None,
                     judged_value: None,
                     uncertainty: None,
@@ -1229,10 +1269,11 @@ fn assemble_result(
             }
             continue;
         };
-        let Some(evaluated) = formula.evaluate(ratios) else {
-            continue;
+        let proxy = if formula.method == EvaluationMethod::StampCharging {
+            evaluated
+        } else {
+            formula.proxy_value(ratios)
         };
-        let proxy = formula.proxy_value(ratios);
         let mut outcome = check_value(evaluated, spec, request.truncate_decimal, formula.verified);
         // 计价指标超合同界是预期行为(已折算成扣款), 只要未越拒收线就不判 Fail.
         // 拒收线本身是 LP 硬约束; 验算走的是用户给的配比, 没有 LP 把关, 故这里显式复核.
@@ -1290,19 +1331,19 @@ fn assemble_result(
         price_robustness: None,
         blend_values: BTreeMap::new(),
     };
-    // 只认算得出来的混合值: 算不出的体检行 value 填的是占位 0.0.
-    let blend_value = |indicator: &str| {
-        result
-            .indicator_check
-            .iter()
-            .find(|check| check.indicator == indicator)
-            .and_then(|check| check.evaluated_value)
-    };
-    if let (Some(vdaf), Some(g), Some(y)) = (blend_value("V"), blend_value("G"), blend_value("Y")) {
-        // 没有灰成分数据, MCI 不修正 (按柳林基准); 见 csr_stamp_charging 的说明.
-        match crate::predict::csr_stamp_in_domain(vdaf, g, y, None) {
-            Ok(estimate) => result.csr_stamp_estimate = Some(estimate),
-            Err(warning) => result.warnings.push(warning),
+    // 保留旧客户端读取的字段，与合同体检复用同一个数。
+    if let Some(check) = result
+        .indicator_check
+        .iter()
+        .find(|check| check.indicator == "CSR")
+    {
+        result.csr_stamp_estimate = check.evaluated_value;
+        if check.evaluated_value.is_none()
+            && (formulas.contains_key("CSR") || used_formulas.contains_key("CSR"))
+        {
+            result
+                .warnings
+                .push("捣固 CSR 超出公式适用范围，不能据此判定强度".into());
         }
     }
     finalize_quality_status(&mut result, specs);
@@ -1433,6 +1474,12 @@ fn finalize_quality_status(result: &mut BlendResult, specs: &[&Spec]) {
             result.quality_status = QualityStatus::NeedsReview;
             return;
         };
+        if check.evaluated_value.is_none()
+            && matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced)
+        {
+            result.quality_status = QualityStatus::NeedsReview;
+            return;
+        }
         match check.status {
             EvaluationStatus::Fail => {
                 result.quality_status = QualityStatus::NeedsReview;
@@ -1457,6 +1504,7 @@ fn finalize_quality_status(result: &mut BlendResult, specs: &[&Spec]) {
 // Clarabel LP 子问题
 // ============================================================================
 
+#[derive(Clone)]
 struct LpProblem {
     /// 参与 Σx=1 的前若干列 (配比变量).
     ratio_count: usize,
@@ -1478,8 +1526,8 @@ impl LpProblem {
     /// 把某个指标推到极值 (Upper 求最小, Lower 求最大), 返回该指标的评估值.
     ///
     /// 只换目标向量, 约束原样复用. 目标只写配比列: 分母恒为 1 且 Σx=1
-    /// (由 `test_all_formulas_have_unit_denominators` 钉住), 故最小化 Σ 分子·x
-    /// 就是最小化该指标本身; 计价档位列留 0, 它们只影响钱, 不影响指标值.
+    /// (由 `test_all_formulas_have_unit_denominators` 钉住)，捣固 CSR 在受限 M40 区间单调递增，
+    /// 因此使用线性量作目标能取得相同的极值配比。
     fn optimize_indicator(&self, formula: &MetricFormula, direction: Direction) -> Option<f64> {
         let sign = match direction {
             Direction::Upper => 1.0,

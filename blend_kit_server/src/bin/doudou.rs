@@ -12,8 +12,7 @@
 //!   master                         线上煤库 (基线 + 覆盖值)
 //!   history                        历史方案
 //!   history measured <id> < x.json 回填实测化验 / 焦炭与炼焦条件
-//!   admin settings [--k 数值|--off] 查看 / 设置煤阶交互 k (管理员)
-//!   admin calibration|csr-model|keys|overrides
+//!   admin csr-model|keys|overrides
 //!   api <METHOD> <路径> [< body]    任意接口
 //! ```
 //!
@@ -43,7 +42,7 @@ const COMMANDS: [&str; 10] = [
 const USAGE: &str =
     "用法: doudou [--profile 名称] login [--server URL] <账号> | logout | whoami | profiles \
 | solve|eval < request.json | master | history [measured <id> < x.json] \
-| admin settings [--k 数值|--off] | admin calibration|csr-model|keys|overrides \
+| admin csr-model|keys|overrides \
 | api <METHOD> <路径> [< body]";
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -66,7 +65,6 @@ struct Profile {
 enum Body {
     None,
     Stdin,
-    Json(Value),
 }
 
 #[derive(Debug, PartialEq)]
@@ -122,21 +120,6 @@ fn parse(args: &[String], default_profile: Option<String>) -> Result<Invocation,
             path: format!("/api/history/{}/measured", encode(id)),
             body: Body::Stdin,
         },
-        ["admin", "settings"] => get("/api/admin/settings"),
-        ["admin", "settings", "--off"] => Command::Call {
-            method: "PUT".into(),
-            path: "/api/admin/settings".into(),
-            body: Body::Json(json!({ "rank_interaction_k": null })),
-        },
-        ["admin", "settings", "--k", value] => {
-            let k: f64 = value.parse().map_err(|_| format!("k 不是数字: {value}"))?;
-            Command::Call {
-                method: "PUT".into(),
-                path: "/api/admin/settings".into(),
-                body: Body::Json(json!({ "rank_interaction_k": k })),
-            }
-        }
-        ["admin", "calibration"] => get("/api/admin/calibration"),
         ["admin", "csr-model"] => get("/api/admin/csr-model"),
         ["admin", "keys"] => get("/api/admin/keys"),
         ["admin", "overrides"] => get("/api/master/overrides"),
@@ -574,7 +557,6 @@ async fn run(invocation: Invocation, dir: &ConfigDir) -> Result<bool, String> {
             let body = match body {
                 Body::None => None,
                 Body::Stdin => Some(read_stdin()?),
-                Body::Json(value) => Some(value.to_string()),
             };
             (method, path, body)
         }
@@ -627,24 +609,6 @@ mod tests {
         assert_eq!(parsed.profile, "ops");
         assert_eq!(parse(&args("whoami"), None).unwrap().profile, "default");
         assert!(parse(&args("whoami --profile"), None).is_err());
-    }
-
-    #[test]
-    fn test_admin_settings_commands() {
-        let parsed = parse(&args("admin settings --k 66.2"), None).unwrap();
-        assert_eq!(
-            parsed.command,
-            Command::Call {
-                method: "PUT".into(),
-                path: "/api/admin/settings".into(),
-                body: Body::Json(json!({ "rank_interaction_k": 66.2 })),
-            }
-        );
-        let off = parse(&args("admin settings --off"), None).unwrap();
-        assert!(
-            matches!(off.command, Command::Call { body: Body::Json(ref v), .. } if v["rank_interaction_k"].is_null())
-        );
-        assert!(parse(&args("admin settings --k abc"), None).is_err());
     }
 
     #[test]

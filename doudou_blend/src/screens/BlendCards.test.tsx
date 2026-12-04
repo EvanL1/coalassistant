@@ -151,7 +151,28 @@ describe("混合指标卡", () => {
     expect(cell.queryByText(/按合同规则记/)).toBeNull();
   });
 
-  it("捣固估算标明只是参考; 低于合同下限时点出来", () => {
+  it("以捣固 CSR 判定合同，只显示一次捣固估算", () => {
+    const csr = check({
+      indicator: "CSR",
+      label_zh: "焦炭强度",
+      value: 66.4,
+      evaluated_value: 66.4,
+      judged_value: 66.4,
+      min: 67,
+      max: null,
+      method: "StampCharging",
+      status: "Fail",
+    });
+    render(<IndicatorCard result={resultWith([csr], { csr_stamp_estimate: 66.4 })} />);
+
+    const cell = within(cellOf("焦炭强度"));
+    expect(cell.getByText("66.4")).toBeTruthy();
+    expect(cell.getByText("捣固公式估算")).toBeTruthy();
+    expect(cell.getByText("未通过")).toBeTruthy();
+    expect(cell.queryByText(/仅供参考/)).toBeNull();
+  });
+
+  it("旧结果保留原判定与另存的捣固参考值", () => {
     const csr = check({
       indicator: "CSR",
       label_zh: "焦炭强度",

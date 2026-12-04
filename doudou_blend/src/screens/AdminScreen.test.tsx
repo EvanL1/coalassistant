@@ -2,13 +2,9 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Calibration } from "../admin";
 import { AdminScreen } from "./AdminScreen";
 
 const mocks = vi.hoisted(() => ({
-  getSettings: vi.fn(),
-  setRankInteractionK: vi.fn(),
-  getCalibration: vi.fn(),
   getCsrModel: vi.fn(),
   listOverrides: vi.fn(),
   addOverrides: vi.fn(),
@@ -21,9 +17,6 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../admin", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../admin")>()),
-  getSettings: mocks.getSettings,
-  setRankInteractionK: mocks.setRankInteractionK,
-  getCalibration: mocks.getCalibration,
   getCsrModel: mocks.getCsrModel,
   listOverrides: mocks.listOverrides,
   addOverrides: mocks.addOverrides,
@@ -43,27 +36,6 @@ vi.mock("../apiKeys", () => ({
   revokeApiKey: vi.fn(),
 }));
 
-const calibration: Calibration = {
-  n: 12,
-  skipped: 2,
-  k: 18.4567,
-  intercept: 0.3,
-  k_std_error: 3.1,
-  d_min: 0.0123,
-  d_max: 0.25,
-  recommended: true,
-  reason: "样本足够, 误差可接受",
-  points: [
-    {
-      id: "p1",
-      occurred_at: "2026-09-01T00:00:00Z",
-      base_csr: 66.04,
-      measured_csr: 63.2,
-      rank_variance: 0.1234,
-    },
-  ],
-};
-
 const override = {
   coal_name: "临北",
   field: "CSR",
@@ -76,11 +48,6 @@ const override = {
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
-  mocks.getSettings.mockResolvedValue({ rank_interaction_k: null });
-  mocks.setRankInteractionK.mockImplementation(async (k: number | null) => ({
-    rank_interaction_k: k,
-  }));
-  mocks.getCalibration.mockResolvedValue(calibration);
   mocks.getCsrModel.mockResolvedValue({
     samples: 7,
     required: 30,
@@ -98,65 +65,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-});
-
-describe("AdminScreen 煤阶交互 k", () => {
-  it("未设置时显示未启用, 保存输入值", async () => {
-    render(<AdminScreen />);
-    await screen.findByText("当前: 未启用");
-
-    fireEvent.change(screen.getByLabelText("煤阶交互 k"), { target: { value: "15" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-
-    await screen.findByText("当前: k = 15");
-    expect(mocks.setRankInteractionK).toHaveBeenCalledWith(15);
-  });
-
-  it("负数在前端拦下, 不发请求", async () => {
-    render(<AdminScreen />);
-    await screen.findByText("当前: 未启用");
-
-    fireEvent.change(screen.getByLabelText("煤阶交互 k"), { target: { value: "-1" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-
-    await screen.findByText("k 必须是 ≥ 0 的数字");
-    expect(mocks.setRankInteractionK).not.toHaveBeenCalled();
-  });
-
-  it("关闭按钮写入 null", async () => {
-    mocks.getSettings.mockResolvedValue({ rank_interaction_k: 20 });
-    render(<AdminScreen />);
-    await screen.findByText("当前: k = 20");
-
-    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
-
-    await screen.findByText("当前: 未启用");
-    expect(mocks.setRankInteractionK).toHaveBeenCalledWith(null);
-  });
-
-  it("展示拟合结果, 采用按钮写入取整后的 k, 不自动套用", async () => {
-    render(<AdminScreen />);
-    await screen.findByText("样本足够, 误差可接受");
-    expect(screen.getByText("拟合 k = 18.5 ± 6.2 (±2σ)")).toBeTruthy();
-    expect(screen.getByText("煤阶方差 D 范围: 0.0123 ~ 0.25")).toBeTruthy();
-    expect(screen.getByText("66.0")).toBeTruthy();
-    expect(mocks.setRankInteractionK).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("button", { name: "采用拟合值 k=18.5" }));
-
-    await waitFor(() => expect(mocks.setRankInteractionK).toHaveBeenCalledWith(18.5));
-  });
-
-  it("不推荐时不显示采用按钮", async () => {
-    mocks.getCalibration.mockResolvedValue({
-      ...calibration,
-      recommended: false,
-      reason: "样本太少, 暂不推荐",
-    });
-    render(<AdminScreen />);
-    await screen.findByText("样本太少, 暂不推荐");
-    expect(screen.queryByRole("button", { name: /采用拟合值/ })).toBeNull();
-  });
 });
 
 describe("AdminScreen CSR 回归模型", () => {

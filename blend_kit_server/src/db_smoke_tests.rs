@@ -34,7 +34,6 @@ fn app_on(pool: &PgPool) -> Router {
                 ADMIN,
             ),
             database: Some(pool.clone()),
-            rank_k: Arc::default(),
         },
     )
 }
@@ -302,13 +301,17 @@ async fn test_history_round_trips() {
     assert_eq!(list[1]["id"], "legacy-1");
     assert_eq!(list[1]["g_measured"], 78.0);
 
-    // 管理端的 k 标定与 CSR 模型读的是这些实测 (有实测 CSR 且存了结果的那些).
-    let admin = By::Session(ADMIN);
-    for uri in ["/api/admin/calibration", "/api/admin/csr-model"] {
-        let (status, body) = call(&app, "GET", uri, admin, None).await;
-        assert_eq!(status, StatusCode::OK, "{uri}");
-        assert_eq!(body["ok"], true, "{uri}");
-    }
+    // 管理端的回归统计仍能读取有实测 CSR 的历史。
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/api/admin/csr-model",
+        By::Session(ADMIN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
 
     let (status, cleared) = call(&app, "DELETE", "/api/history", user, None).await;
     assert_eq!((status, cleared), (StatusCode::OK, json!({"deleted": 2})));
@@ -497,38 +500,57 @@ async fn test_coal_overrides_round_trip() {
     db.drop().await;
 }
 
-/// 全局设置 (`app_settings` 里的煤阶交互 k): 写入、读回、启动时读、关闭即删行.
+/// 在旧记录上运行退役迁移，只移除旧系数并停用指定煤，快照版本随改动递增。
 #[tokio::test]
 #[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]
-async fn test_settings_round_trip() {
-    let db = TestDb::migrated("smoke_settings").await;
-    let app = app_on(&db.pool);
-    let admin = By::Session(ADMIN);
-    let settings = "/api/admin/settings";
-    let k_of = |body: &Value| body["settings"]["rank_interaction_k"].clone();
-
-    let (status, body) = call(&app, "GET", settings, admin, None).await;
-    assert_eq!((status, k_of(&body)), (StatusCode::OK, Value::Null));
-    assert_eq!(admin::load_rank_interaction_k(&db.pool).await, None);
-
-    for k in [50.0, 66.5] {
-        let put = json!({"rank_interaction_k": k});
-        let (status, body) = call(&app, "PUT", settings, admin, Some(put)).await;
-        assert_eq!((status, k_of(&body)), (StatusCode::OK, json!(k)));
-        let (_, body) = call(&app, "GET", settings, admin, None).await;
-        assert_eq!(k_of(&body), json!(k));
-        assert_eq!(admin::load_rank_interaction_k(&db.pool).await, Some(k));
+async fn test_stamp_migration_preserves_assays_and_history() {
+    let db = TestDb::migrated("smoke_stamp").await;
+    let seeded =
+        json!({"灵煤":{"enabled":true, "props_override":{"Y":23}}, "明鑫":{"enabled":true}});
+    sqlx::query("INSERT INTO web_user_state(username, coal_prefs, version) VALUES ('user', $1, 7), ('empty', '{}', 3)")
+        .bind(seeded).execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO app_settings(key,value) VALUES ('rank_interaction_k','66'),('other','8')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO web_blend_history(id, username, occurred_at, contract_name, cost_cif, result_json, csr_measured) VALUES ('one','user',now(),'旧单',123,$1,63)")
+        .bind(json!({"k":66}))
+        .execute(&db.pool).await.unwrap();
+    let migration = include_str!("../migrations/0018_retire_rank_k_archive_lingmei.sql");
+    for _ in 0..2 {
+        sqlx::raw_sql(migration).execute(&db.pool).await.unwrap();
     }
-
-    let off = json!({"rank_interaction_k": null});
-    let (status, body) = call(&app, "PUT", settings, admin, Some(off)).await;
-    assert_eq!((status, k_of(&body)), (StatusCode::OK, Value::Null));
-    assert_eq!(admin::load_rank_interaction_k(&db.pool).await, None);
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_settings")
-        .fetch_one(&db.pool)
+    let state: (Value, i64) =
+        sqlx::query_as("SELECT coal_prefs,version FROM web_user_state WHERE username='user'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        state,
+        (
+            json!({"灵煤":{"enabled":false, "props_override":{"Y":23}}, "明鑫":{"enabled":true}}),
+            8
+        )
+    );
+    let empty: (Value, i64) =
+        sqlx::query_as("SELECT coal_prefs,version FROM web_user_state WHERE username='empty'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(empty, (json!({}), 3));
+    let history: (Value, f64) =
+        sqlx::query_as("SELECT result_json,csr_measured FROM web_blend_history WHERE id='one'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(history, (json!({"k":66}), 63.0));
+    let settings: Vec<(String, Value)> = sqlx::query_as("SELECT key,value FROM app_settings")
+        .fetch_all(&db.pool)
         .await
         .unwrap();
-    assert_eq!(rows, 0, "关闭即删行, 库里不留 0 或 null");
+    assert_eq!(settings, vec![("other".into(), json!(8))]);
     db.drop().await;
 }
 
@@ -604,7 +626,6 @@ async fn test_read_endpoints_answer_on_an_empty_database() {
         ("/api/mcci", By::Session(USER)),
         ("/api/admin/quotes", By::Session(ADMIN)),
         ("/api/admin/quotes?limit=5", By::Session(ADMIN)),
-        ("/api/admin/calibration", By::Session(ADMIN)),
         ("/api/admin/csr-model", By::Session(ADMIN)),
         ("/api/master/overrides", By::Session(ADMIN)),
     ] {

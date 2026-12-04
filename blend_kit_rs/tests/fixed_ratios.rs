@@ -94,7 +94,10 @@ fn test_fixed_ratios_give_weighted_indicators_and_cost() {
         ("V", 248.0 / 11.0),
         ("G", 936.0 / 11.0),
         ("Y", 220.0 / 11.0),
-        ("CSR", 691.0 / 11.0),
+        (
+            "CSR",
+            predict::csr_stamp_charging(248.0 / 11.0, 936.0 / 11.0, 20.0, None),
+        ),
     ] {
         let got = value_of(&result, indicator);
         assert!(

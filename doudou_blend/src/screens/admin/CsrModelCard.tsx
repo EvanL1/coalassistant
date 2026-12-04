@@ -1,12 +1,12 @@
 /**
- * 后台卡片 2 - CSR 回归模型.
+ * 后台历史实测 CSR 回归模型.
  *
- * 只看进度: 回填样本攒够之前回归不可信, 也还没接进求解.
+ * 展示历史回填样本量和回归拟合质量。
  */
 import { useEffect, useState } from "react";
 import { getCsrModel, type CsrModelStatus } from "../../admin";
 import { errorMessage } from "../../http";
-import { errorText, hintText } from "./styles";
+import { errorText } from "./styles";
 
 export function CsrModelCard() {
   const [model, setModel] = useState<CsrModelStatus | null>(null);
@@ -25,7 +25,6 @@ export function CsrModelCard() {
   return (
     <div className="card">
       <div className="card-title">CSR 回归模型</div>
-      <p style={hintText}>样本够了之后再接入求解, 目前不影响配方.</p>
       {error && <div style={errorText}>{error}</div>}
       {!model && !error && (
         <div style={{ fontSize: 12, color: "var(--c-text-3)" }}>加载中...</div>
