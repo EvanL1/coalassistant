@@ -63,6 +63,27 @@ pub(crate) fn analyze(
     template.price_robustness = None;
     template.fixed_ratios = None;
 
+    // 主配方的硬性岩相/计价拒收线可以验算时，改价比较也要保有同等化验条件。
+    // 在重解前筛选，仍可找到另一份实测齐全的备选；事后只剔掉第一名会漏解。
+    let petro = template.specs.iter().find(|spec| {
+        spec.enabled
+            && spec.indicator == "petro"
+            && matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced)
+    });
+    let measured_base = base
+        .indicator_check
+        .iter()
+        .any(|c| c.indicator == "petro" && c.evaluated_value.is_some());
+    let pending_price =
+        petro.is_some_and(|s| s.enforcement == Enforcement::Priced) && !measured_base;
+    if petro.is_some() && measured_base {
+        template
+            .coals
+            .retain(|coal| coal.has("rran") && coal.has("petro_sd"));
+        template
+            .min_ratios
+            .retain(|name, _| template.coals.iter().any(|coal| &coal.name == name));
+    }
     let errors = price_errors(&template, original);
     let analysis = Analysis {
         template: &template,
@@ -76,7 +97,13 @@ pub(crate) fn analyze(
     }
     let swings = analysis.swings(base, &errors, config.swing_range);
     let price_error = weighted_error(&base.recipe, &errors);
-    let robust = analysis.robust_recipe(&errors, base_cost, config.tolerance, price_error);
+    let robust = if pending_price {
+        // 主配方自己的岩相扣款还没算出，无法给出可比较的成本差额。
+        warnings.push("价格稳健性: 主配方岩相扣款待实测，暂不比较备选配方成本".into());
+        None
+    } else {
+        analysis.robust_recipe(&errors, base_cost, config.tolerance, price_error)
+    };
     if analysis.failures.get() > 0 {
         warnings.push(format!(
             "价格稳健性: {} 次改价重解失败, 部分门槛可能偏大",

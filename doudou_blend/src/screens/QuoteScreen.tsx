@@ -100,7 +100,7 @@ function rowFieldErrors(row: QuoteRow): RowFieldError[] {
   const fields: (Omit<RowFieldError, "error"> & { error: string | null })[] = [
     { field: `${name}:fob`, label: `${name} 出厂价`, raw: row.fob, error: fobField(row.fob).error },
     { field: `${name}:frt`, label: `${name} 运费`, raw: row.frt, error: frtField(row.frt).error },
-    ...INDICATOR_ORDER.map((key) => ({
+    ...INDICATOR_ORDER.filter((key) => key !== "petro").map((key) => ({
       field: `${name}:prop:${key}`,
       label: `${name} ${INDICATOR_LABEL[key]}`,
       raw: row.props[key] ?? "",
@@ -116,6 +116,7 @@ function rowFieldErrors(row: QuoteRow): RowFieldError[] {
 function propEdits(row: QuoteRow): Partial<Record<IndicatorKey, number>> {
   const changed: Partial<Record<IndicatorKey, number>> = {};
   for (const key of INDICATOR_ORDER) {
+    if (key === "petro") continue;
     const { value } = propField(row.props[key]);
     if (value != null && value !== row.coal.props[key]) {
       changed[key] = value;
@@ -587,6 +588,11 @@ function QuoteRowCard({
       {row.expanded && (
         <div className="quote-props">
           {INDICATOR_ORDER.map((key) => {
+            if (key === "petro") return (
+              <label key={key}>本批标准差 S
+                <input aria-label={`${name} petro`} readOnly value={row.coal.props.petro_sd ?? ""} placeholder="待实测" />
+              </label>
+            );
             const text = row.props[key] ?? String(row.coal.props[key] ?? "");
             const { error } = propField(row.props[key]);
             const visible =

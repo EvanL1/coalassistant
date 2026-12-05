@@ -38,16 +38,17 @@ pub fn label_zh(key: &str) -> &'static str {
 ///
 /// 字段来源(责任部门):
 ///   props 中的 S/A/V/G/Y/M    -> 化验单 (质检)
-///   props 中的 petro/CSR      -> 经验值 (技术)
+///   props 中的 petro/CSR      -> 旧单煤规格 / 经验值 (技术)
+///   props 中的 rran/petro_sd/rmax -> 选中的同批次煤岩报告
 ///   fob                       -> 报价单 (采购)
 ///   frt                       -> 物流报价 (物流)
 ///
 /// props 用 HashMap 是为了**指标缺失时跳过**, 而不是为了运行时加新指标.
-/// 8 项指标是固定集合, 见 INDICATORS 常量.
+/// 8 项合同指标见 INDICATORS，另可输入上述三个批次化验字段。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Coal {
     pub name: String,
-    /// 8 项指标的实测/经验值. 缺失项不放.
+    /// 单煤指标及选中批次化验值。缺失项不放。
     pub props: HashMap<String, f64>,
     /// 出厂价 (FOB), 元/吨.
     pub fob: f64,
@@ -95,7 +96,16 @@ impl Coal {
     }
 
     pub fn get(&self, indicator: &str) -> Option<f64> {
-        self.props.get(indicator).copied()
+        // 单煤计价优先选中批次的实测标准差，旧商品规格仍可计价。
+        // 配合煤方差直接读取 rran、petro_sd，完全独立于商品规格。
+        if indicator == "petro" {
+            self.props
+                .get("petro_sd")
+                .or_else(|| self.props.get("petro"))
+                .copied()
+        } else {
+            self.props.get(indicator).copied()
+        }
     }
 }
 
@@ -745,13 +755,14 @@ pub struct IndicatorCheck {
 }
 
 /// 体检行的算法. `AffineCalibration` / `Histogram` / `Moments` / `Regression` 现在不会再
-/// 产出 (对应的评估器与精确岩相已删), 留着是为了读得回以前存下的结果.
+/// 产出，保留用于读取历史结果。当前批次方差模型使用 ReflectanceDistribution。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EvaluationMethod {
     #[default]
     Linear,
     ProvisionalLinear,
     StampCharging,
+    ReflectanceDistribution,
     AffineCalibration,
     Histogram,
     Moments,

@@ -638,3 +638,42 @@ async fn test_read_endpoints_answer_on_an_empty_database() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     db.drop().await;
 }
+
+#[tokio::test]
+#[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]
+async fn assay_batch_summary_keeps_missing_values_and_requires_a_session() {
+    let db = TestDb::migrated("assay_records").await;
+    sqlx::query(
+        "INSERT INTO coal_assay_samples
+        (analysis_id,report_id,sample_date,sample_name,coal_use,classification_basis,rran)
+        VALUES ('batch-1','lab','2024-01-01','测试煤','用途待确认','送检名称',1.25)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = app_on(&db.pool);
+    let (status, _) = call(&app, "GET", "/api/coal-assays", By::Nobody, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/coal-assays")
+                .header(header::COOKIE, format!("doudou_session={USER}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result[0]["analysis_id"], "batch-1");
+    assert_eq!(result[0]["rran"], 1.25);
+    assert_eq!(result[0].get("petro_sd"), Some(&Value::Null));
+    assert_eq!(result[0].get("rmax"), Some(&Value::Null));
+    db.drop().await;
+}

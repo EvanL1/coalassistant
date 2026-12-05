@@ -158,7 +158,7 @@ pub(crate) fn judging_allowance(value: f64, executed: f64, rule: &AcceptanceRule
 
 /// 一项指标按配比算出来的式子: `intercept + Σ分子·x / Σ分母·x`.
 ///
-/// 捣固 CSR 的线性量为 M40，其余指标直接按配比加权。当前截距为 0，分母系数为 1。
+/// 捣固 CSR 的线性量为 M40，其余线性公式直接按配比加权。岩相单独按全方差求解。当前截距为 0，分母系数为 1。
 /// 这两样留着不删, 是因为去掉它们会改变浮点运算的次序 (`0.0 + x`、`x / Σ配比`),
 /// 结果的末位不保证不变.
 #[derive(Debug, Clone)]
@@ -513,6 +513,9 @@ pub(crate) fn check_value(
 }
 
 pub(crate) fn formula_for(indicator: &str, coals: &[&Coal]) -> Option<MetricFormula> {
+    if indicator == "petro" {
+        return None; // 配合煤反射率方差由实际入配批次计算。
+    }
     if indicator == "CSR" {
         let m40 = coals
             .iter()
@@ -536,7 +539,7 @@ pub(crate) fn formula_for(indicator: &str, coals: &[&Coal]) -> Option<MetricForm
         // 这三项在求解器中按质量加权，算法本身可精确复算。
         "S" | "A" | "M" => (EvaluationMethod::Linear, true),
         // 其余指标混合后并不严格线性, 加权值只是估算, 不冒充已验证的结果。
-        "V" | "G" | "Y" | "petro" => (EvaluationMethod::ProvisionalLinear, false),
+        "V" | "G" | "Y" => (EvaluationMethod::ProvisionalLinear, false),
         _ => (EvaluationMethod::Unavailable, false),
     };
     Some(MetricFormula::linear(proxy, method, verified))
@@ -552,7 +555,11 @@ pub(crate) fn validate_coal(coal: &Coal) -> Result<(), String> {
         return Err(format!("{} 的价格必须是非负有限数", coal.name));
     }
     if coal.props.iter().any(|(indicator, value)| {
-        !INDICATORS.contains(&indicator.as_str()) || !value.is_finite() || *value < 0.0
+        !(INDICATORS.contains(&indicator.as_str())
+            || matches!(indicator.as_str(), "rran" | "rmax" | "petro_sd"))
+            || !value.is_finite()
+            || *value < 0.0
+            || (matches!(indicator.as_str(), "rran" | "rmax") && *value > 100.0)
     }) {
         return Err(format!("{} 含未知指标、负值或非法数值", coal.name));
     }

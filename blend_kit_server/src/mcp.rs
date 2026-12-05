@@ -669,7 +669,7 @@ fn format_result(built: &today::TodayRequest, result: &BlendResult) -> String {
 
     let checks = &result.indicator_check;
     if !checks.is_empty() {
-        out.push("指标 (达标结论已按合同判定规则判过):".into());
+        out.push("指标与合同判定:".into());
         for check in checks {
             out.push(indicator_line(check, spec_of(&check.indicator)));
         }
@@ -786,13 +786,17 @@ fn infeasible_line(bound: &InfeasibleBound, spec: Option<&Spec>) -> String {
 /// 指标行: 真实值, 合同规则取舍后的判定值 (与真实值不同时), 合同界, 结论.
 fn indicator_line(check: &IndicatorCheck, spec: Option<&Spec>) -> String {
     let rule = spec.map(acceptance);
-    let value = if check.method == EvaluationMethod::Unavailable {
+    let value = if check.method == EvaluationMethod::Unavailable && check.indicator == "petro" {
+        None
+    } else if check.method == EvaluationMethod::Unavailable {
         check.proxy_value
     } else {
         Some(check.value)
     };
     let mut line = if check.method == EvaluationMethod::StampCharging {
         "- 捣固焦炭强度 CSR".to_string()
+    } else if check.method == EvaluationMethod::ReflectanceDistribution {
+        "- 岩相 σ（同批 Rran 与标准差估算）".to_string()
     } else {
         format!("- {}", label(&check.indicator))
     };
@@ -926,6 +930,9 @@ fn status_text(check: &IndicatorCheck, spec: Option<&Spec>) -> String {
             // CSR 缺 V/G/Y 和捣固公式域外都返回 Unavailable；域外原因由核心写在 warnings。
             _ if check.method == EvaluationMethod::Unavailable && check.indicator == "CSR" => {
                 "无法判定 (捣固公式没有有效估值)".into()
+            }
+            _ if check.method == EvaluationMethod::Unavailable && check.indicator == "petro" => {
+                "待实测（参配煤缺同批 Rran 或标准差 S）".into()
             }
             _ if check.method == EvaluationMethod::Unavailable => {
                 "无法判定 (有参配煤缺这项数据)".into()
@@ -1074,6 +1081,13 @@ fn find_coal(args: &Map<String, Value>, context: &Context) -> Result<String, Str
         let props: Vec<String> = blend_kit::INDICATORS
             .iter()
             .filter_map(|k| {
+                if *k == "petro" {
+                    return coal
+                        .props
+                        .get("petro_sd")
+                        .and_then(Value::as_f64)
+                        .map(|sd| format!("本批标准差 S {sd}"));
+                }
                 coal.props.get(*k).and_then(Value::as_f64).map(|v| {
                     let mark = if coal.overridden.iter().any(|o| o == k) {
                         match entry["props"][*k].as_f64() {
@@ -1870,6 +1884,41 @@ mod tests {
         // 原值在界外一点点: 四舍五入会显示成界上的数, 要往界外取.
         let shown = display_value(0.30000001, Some(0.30000001), Some(&raw), Some(&raw_rule));
         assert!(!within(shown.parse().unwrap(), &raw, 0.0), "{shown}");
+    }
+
+    #[test]
+    fn batch_selection_reaches_estimated_price_solver_and_fixed_ratios() {
+        let mut context = context();
+        for (coal, id, mean) in [("低硫", "A", 1.0), ("高硫", "B", 1.2)] {
+            context.storage.coal_prefs[coal]["reflectance_assay"] =
+                json!({"analysis_id":id,"rran":mean,"petro_sd":0.1,"rmax":1.8});
+        }
+        let specs = json!({"petro":{"max":0.15}});
+        let (today, error) = call_with(&context, "today_blend", json!({"specs":specs}));
+        assert!(
+            !error && today.contains("同批 Rran 与标准差估算"),
+            "{today}"
+        );
+        let ratios = json!({"ratios":{"低硫":1,"高硫":1},"specs":specs});
+        let (fixed, error) = call_with(&context, "check_ratios", ratios.clone());
+        assert!(!error && fixed.contains("标准差估算） 0.14"), "{fixed}");
+        context.storage.coal_prefs["低硫"]["reflectance_assay"]["rran"] = Value::Null;
+        let (missing, error) = call_with(&context, "check_ratios", ratios);
+        assert!(
+            !error && missing.contains("岩相 σ (合同 ≤0.15): 待实测"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn test_unavailable_petro_is_pending_without_proxy() {
+        let built = fabricated(json!([{"indicator":"petro","direction":"Upper","max":0.15}]));
+        let result = json!({"ok":true,"recipe":{},"indicator_check":[
+            {"indicator":"petro","label_zh":"岩相","value":0.0,"proxy_value":0.01,"binding":false,
+             "status":"Unverified","method":"Unavailable"}]});
+        let text = format_result(&built, &typed_result(&result));
+        assert!(text.contains("岩相 σ (合同 ≤0.15): 待实测"), "{text}");
+        assert!(!text.contains("0.01") && !text.contains("达标"), "{text}");
     }
 
     #[test]

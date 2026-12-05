@@ -12,7 +12,9 @@
     "build": "tsc && vite build",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:desktop": "tsc && vite build --config vite.desktop.config.ts",
+    "dev:desktop": "vite --config vite.desktop.config.ts"
   },
   "dependencies": {
     "react": "^19.1.0",

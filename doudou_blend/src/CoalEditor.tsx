@@ -3,13 +3,16 @@
  *
  * 入口: 点煤池里的煤卡 → 弹出
  * 功能:
- *   - 改 8 项化验值 (S/A/V/G/Y/petro/CSR/M)
+ *   - 改化验值 (S/A/V/G/Y/CSR/M)，煤岩按分析编号关联本批检测
  *   - 启用/停用
  *   - 不录价: 单煤真实报价拿不到, 煤价一律按质量估算 (见 domain/resolvedCoal.ts)
  *   - "重置为 master 默认" 按钮 (清除 user_overrides)
  */
 import { useEffect, useState } from "react";
 import { resolveCoal, type CoalOrigin } from "./domain/resolvedCoal";
+import { loadAssays } from "./assays";
+import type { AssaySummary } from "./AssayTable";
+import { errorMessage } from "./http";
 import { guaranteeIssue } from "./penalty";
 import { getPenaltyTemplate } from "./penaltyStorage";
 import { INDICATOR_LABEL, INDICATOR_ORDER } from "./types";
@@ -36,6 +39,7 @@ interface Props {
 
 interface FormState {
   enabled: boolean;
+  assay: CoalPref["reflectance_assay"];
   props: Record<string, string>;
   /** 该煤采购合同的保证值 (买入侧): 达不到这个数供应商扣钱, 到厂价更低. */
   guarantees: Record<string, string>;
@@ -49,6 +53,7 @@ function toForm(
   const resolved = resolveCoal(coal, pref, origin);
   return {
     enabled: resolved.requestedEnabled,
+    assay: pref?.reflectance_assay,
     props: Object.fromEntries(
       INDICATOR_ORDER.map((key) => [
         key,
@@ -80,6 +85,17 @@ export function CoalEditor({
   const [form, setForm] = useState<FormState>(() =>
     toForm(coal, pref, origin),
   );
+  const [assays, setAssays] = useState<AssaySummary[]>([]);
+  const [assayError, setAssayError] = useState("");
+  useEffect(() => {
+    let active = true;
+    loadAssays().then((rows) => {
+      if (active) setAssays(rows);
+    }).catch((error: unknown) => {
+      if (active) setAssayError(errorMessage(error));
+    });
+    return () => { active = false; };
+  }, []);
   // 采购扣款模板只在打开煤卡时读一次: 模板的编辑入口在煤池屏顶部, 与这个
   // 弹层不会同时开着.
   const [template] = useState(() => getPenaltyTemplate());
@@ -147,6 +163,7 @@ export function CoalEditor({
 
     setCoalPref(coal.name, {
       enabled: form.enabled,
+      reflectance_assay: form.assay,
       props_override: Object.keys(propsOverride).length > 0 ? propsOverride : undefined,
       // 清空某项保证值就得让它从 map 里消失: 留着 undefined 会被
       // mergePurchaseTerms 跳过(它只认有限数), 但 JSON 往返后行为一致, 干脆整
@@ -242,7 +259,34 @@ export function CoalEditor({
           {/* 化验值 */}
           <div className="edit-section">
             <div className="edit-section-title">化验指标</div>
-            {INDICATOR_ORDER.map((k) => (
+            <label className="edit-row">
+              <span className="edit-row-label">本批煤岩化验</span>
+              <select
+                aria-label="本批煤岩化验"
+                value={form.assay?.analysis_id ?? ""}
+                onChange={(e) => {
+                  const selected = assays.find((row) => row.analysis_id === e.target.value);
+                  const assay = selected && {
+                    analysis_id: selected.analysis_id, rran: selected.rran,
+                    petro_sd: selected.petro_sd, rmax: selected.rmax,
+                  };
+                  setForm({ ...form, assay });
+                }}
+              >
+                <option value="">未关联批次</option>
+                {form.assay && !assays.some((r) => r.analysis_id === form.assay?.analysis_id) && (
+                  <option value={form.assay.analysis_id}>{form.assay.analysis_id}</option>
+                )}
+                {assays.map((r) => <option key={r.analysis_id} value={r.analysis_id}>
+                  {r.sample_name} · {r.sample_date} · {r.analysis_id}
+                </option>)}
+              </select>
+            </label>
+            {assayError && <div className="edit-input-error">化验批次读取失败：{assayError}</div>}
+            {form.assay && <div className="indicator-meta">
+              Rran {form.assay.rran ?? "—"}% · 标准差 S {form.assay.petro_sd ?? "—"} · Rmax {form.assay.rmax ?? "—"}%
+            </div>}
+            {INDICATOR_ORDER.filter((k) => k !== "petro").map((k) => (
               <div key={k}>
                 <div className="edit-row">
                   <div className="edit-row-label">{INDICATOR_LABEL[k]}</div>

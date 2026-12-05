@@ -22,6 +22,9 @@ export type CoalReadiness =
   | "duplicate_name"
   | "invalid_override";
 
+// 这三项只认关联批次，忽略煤库或旧偏好里散存的同名键。
+const BATCH_KEYS = ["rran", "petro_sd", "rmax"] as const;
+const batchKey = (key: string) => BATCH_KEYS.some((item) => item === key);
 const INDICATOR_KEYS = new Set<string>(INDICATOR_ORDER);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -98,6 +101,7 @@ export function resolveCoal(
     invalidOverride = true;
   } else {
     for (const [key, value] of Object.entries(baseProps)) {
+      if (batchKey(key)) continue;
       if (!INDICATOR_KEYS.has(key)) {
         invalidOverride = true;
         continue;
@@ -121,6 +125,7 @@ export function resolveCoal(
       invalidOverride = true;
     } else {
       for (const [key, value] of Object.entries(propsOverride)) {
+        if (batchKey(key)) continue;
         if (!INDICATOR_KEYS.has(key)) {
           invalidOverride = true;
           continue;
@@ -138,6 +143,14 @@ export function resolveCoal(
     }
   }
 
+  const assay = safePref?.reflectance_assay;
+  if (typeof assay?.analysis_id === "string" && assay.analysis_id.trim()) {
+    for (const key of BATCH_KEYS) {
+      const value = assay[key];
+      if (isValidNumber(value)) props[key] = value;
+    }
+  }
+
   const effectiveEnabled = requestedEnabled && !hidden;
   let readiness: CoalReadiness;
   if (hidden) {
@@ -150,7 +163,7 @@ export function resolveCoal(
     readiness = "ready";
   }
 
-  const hasOverrides = Object.keys(overriddenProps).length > 0;
+  const hasOverrides = Object.keys(overriddenProps).length > 0 || !!assay?.analysis_id;
 
   return {
     origin,

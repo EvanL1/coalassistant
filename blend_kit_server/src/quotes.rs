@@ -150,7 +150,16 @@ pub(crate) fn validate(batch: &QuoteBatch) -> Result<(), String> {
 /// 询价表是以后校准估价系数的样本: 指标须是已知指标, 值为空或物理量程内的有限数
 /// (量程同煤库覆盖值, 见 [`INDICATOR_RANGE`]).
 fn validate_prop(name: &str, key: &str, value: &Value) -> Result<(), String> {
-    let Some((_, lo, hi)) = INDICATOR_RANGE.iter().find(|(known, _, _)| *known == key) else {
+    // 询价同时存下选中批次的煤岩测值。量程延用化验表，标准差只要求非负。
+    let range = match key {
+        "rran" | "rmax" => Some((0.0, 100.0)),
+        "petro_sd" => Some((0.0, f64::MAX)),
+        _ => INDICATOR_RANGE
+            .iter()
+            .find(|(known, _, _)| *known == key)
+            .map(|(_, lo, hi)| (*lo, *hi)),
+    };
+    let Some((lo, hi)) = range else {
         let known: Vec<&str> = INDICATOR_RANGE.iter().map(|(known, _, _)| *known).collect();
         return Err(format!(
             "{name} 的指标 {key:?} 不认识, 只接受 {}",
@@ -161,7 +170,7 @@ fn validate_prop(name: &str, key: &str, value: &Value) -> Result<(), String> {
         return Ok(());
     }
     match value.as_f64().filter(|number| number.is_finite()) {
-        Some(number) if (*lo..=*hi).contains(&number) => Ok(()),
+        Some(number) if (lo..=hi).contains(&number) => Ok(()),
         Some(number) => Err(format!(
             "{name} 的指标 {key} = {number} 超出物理量程 [{lo}, {hi}]"
         )),
@@ -705,6 +714,8 @@ mod tests {
             (json!({ "A": 50.01 }), "A"),
             (json!({ "S": 10.5 }), "S"),
             (json!({ "petro": 1.2 }), "petro"),
+            (json!({ "rran": 101 }), "rran"),
+            (json!({ "petro_sd": -0.1 }), "petro_sd"),
             (json!({ "M": 31 }), "M"),
             (json!({ "Ro": 1.1 }), "Ro"),
             (json!({ "": 1 }), "\"\""),
@@ -723,7 +734,8 @@ mod tests {
     fn test_validate_accepts_nulls_and_range_edges() {
         let mut edge = item("临北", 2150.0);
         edge.props = serde_json::from_value(json!({
-            "S": 0, "A": 50, "V": 50.0, "G": null, "Y": 0, "petro": 1, "CSR": 100, "M": 30
+            "S": 0, "A": 50, "V": 50.0, "G": null, "Y": 0, "petro": 1, "CSR": 100, "M": 30,
+            "rran": 1.25, "rmax": 1.31, "petro_sd": 0.0
         }))
         .unwrap();
         assert_eq!(validate(&batch(vec![edge])), Ok(()));

@@ -96,6 +96,9 @@ function buildOrderText(
       : `到厂价 ${cost.cif_per_ton.toFixed(2)} 元/吨`;
     lines.push(`${priceLine} | 数值界内 ${passing}/${total} | 质量 ${quality}`);
   }
+  if (contractChecks.some((check) => check.indicator === "petro" && check.method === "Unavailable")) {
+    lines.push("岩相待实测：参配煤缺同批 Rran 或标准差 S");
+  }
   lines.push("──────────────────");
   for (const o of [...result.orders].sort((a, b) => b.ratio - a.ratio)) {
     const pct = `${(o.ratio * 100).toFixed(1)}%`;

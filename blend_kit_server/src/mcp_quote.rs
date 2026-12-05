@@ -23,7 +23,7 @@ pub(super) fn tool(quantity: &Value, specs: &Value) -> (&'static str, Value) {
                             "fob": { "type": "number", "description": "出厂价 (含税), 元/吨" },
                             "frt": { "type": "number", "description": "运费, 元/吨; 没问到可省, 按 0 计并在结果里提示" },
                             "props": { "type": "object", "additionalProperties": { "type": "number" },
-                                       "description": "这批煤当场给的化验值, 键为 S / A / V / G / Y / petro / CSR / M; 只用于本次计算与存档, 不改煤池" }
+                                       "description": "这批煤当场给的化验值, 键为 S / A / V / G / Y / CSR / M; 只用于本次计算与存档, 不改煤池" }
                         } },
                         "description": "完整煤名 → 这种煤的报价, 如 {\"明鑫\": {\"fob\": 1850, \"frt\": 60}, \"豹子沟\": {\"fob\": 1720}}; 煤名对不上就不求解, 并列出名字相近的煤" },
             "total_quantity": quantity,
@@ -89,7 +89,7 @@ fn parse_quotes(args: &Map<String, Value>) -> Result<Vec<Quote>, String> {
     }
     Err(format!(
         "报价写得不对, 没有求解:\n- {}\n每种煤给 fob (出厂价, 元/吨, 须为正), 可带 frt (运费, 元/吨) \
-         与 props (当场给的化验值, 键为 S / A / V / G / Y / petro / CSR / M).",
+         与 props (当场给的化验值, 键为 S / A / V / G / Y / CSR / M).",
         errors.join("\n- ")
     ))
 }
@@ -117,6 +117,14 @@ fn parse_quote(name: &str, value: &Value) -> Result<Quote, String> {
         Some(Value::Object(props)) => props.clone(),
         Some(_) => return Err(format!("「{name}」的 props 须为对象: 指标 → 化验值")),
     };
+    if props
+        .keys()
+        .any(|key| matches!(key.as_str(), "rran" | "rmax" | "petro_sd"))
+    {
+        return Err(format!(
+            "「{name}」的煤岩指标请在煤池按分析编号选择本批化验"
+        ));
+    }
     Ok(Quote {
         name: name.to_string(),
         fob,

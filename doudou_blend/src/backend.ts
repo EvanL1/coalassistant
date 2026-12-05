@@ -28,11 +28,13 @@ interface Backend {
 
 /** 从 BlendResult 的 indicator_check 抽出回归自变量 X (混合后 6 项指标). 缺任一项 → null. */
 function deriveMixed(result: BlendResult): MixedIndicators | null {
-  const byKey = new Map(result.indicator_check.map((ic) => [ic.indicator, ic.value]));
+  const byKey = new Map(result.indicator_check
+    .filter((ic) => ic.method !== "Unavailable")
+    .map((ic) => [ic.indicator, ic.evaluated_value ?? ic.value]));
   const out = {} as MixedIndicators;
   for (const indicator of MIXED_KEYS) {
     const v = byKey.get(indicator);
-    if (v == null) return null; // 缺任一指标 → 无完整 X, 不可回填
+    if (v == null || !Number.isFinite(v)) return null; // 缺任一指标 → 无完整 X, 不可回填
     out[indicator.toLowerCase() as keyof MixedIndicators] = v;
   }
   return out;

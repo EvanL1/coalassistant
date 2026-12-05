@@ -22,7 +22,7 @@
 //! 会留在 recipe 里 (见 `optimizer::output_grain`), 在第 1 步被当成不到一铲的煤: 去掉或提到一铲.
 
 use crate::model::*;
-use crate::optimizer::MIN_RATIO_TOLERANCE;
+use crate::optimizer::{MIN_RATIO_TOLERANCE, REFLECTANCE_SEARCH_NOTE};
 use crate::quality::{acceptance_rule, quantum};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -106,7 +106,9 @@ pub(crate) fn solve(request: &BlendRequest, resolve: &Resolve) -> BlendResult {
         } else {
             format!("每种煤至少一铲 ({tons} 吨) 时找不到可行配方")
         };
-        return BlendResult::infeasible(&reason, root.warnings);
+        let mut result = BlendResult::infeasible(&reason, root.warnings);
+        result.undetermined = search.truncated;
+        return result;
     };
     let min_share = search.min_share;
     let mut result = match whole_shovels(&node, lp, total, resolve) {
@@ -144,19 +146,29 @@ struct Search<'a> {
 
 impl Search<'_> {
     fn explore(&mut self, node: BlendRequest, result: BlendResult) {
+        let uncertain = result.warnings.iter().any(|w| w == REFLECTANCE_SEARCH_NOTE);
+        self.truncated |= uncertain || result.undetermined;
         let Some(cost) = net_cost(&result) else {
             return;
         };
-        if self
-            .best
-            .as_ref()
-            .and_then(|(_, best)| net_cost(best))
-            .is_some_and(|best| cost >= best - COST_EPS)
+        if !uncertain
+            && self
+                .best
+                .as_ref()
+                .and_then(|(_, best)| net_cost(best))
+                .is_some_and(|best| cost >= best - COST_EPS)
         {
             return;
         }
         let Some(name) = self.short_of_one(&node, &result) else {
-            self.best = Some((node, result));
+            if self
+                .best
+                .as_ref()
+                .and_then(|(_, best)| net_cost(best))
+                .is_none_or(|best| cost < best)
+            {
+                self.best = Some((node, result));
+            }
             return;
         };
         // 用户自己给了下限的煤不能去掉, 只能往上提.
@@ -270,11 +282,15 @@ fn apportion(ratios: &[f64], total: u32) -> Vec<u32> {
     }
 }
 
-fn failed(result: &BlendResult) -> HashSet<&str> {
+fn failed<'a>(result: &'a BlendResult, keep_evaluated: &HashSet<&str>) -> HashSet<&'a str> {
     result
         .indicator_check
         .iter()
-        .filter(|check| check.status == EvaluationStatus::Fail)
+        .filter(|check| {
+            check.status == EvaluationStatus::Fail
+                || (check.evaluated_value.is_none()
+                    && keep_evaluated.contains(check.indicator.as_str()))
+        })
         .map(|check| check.indicator.as_str())
         .collect()
 }
@@ -342,13 +358,26 @@ fn whole_shovels(node: &BlendRequest, lp: BlendResult, total: u32, resolve: &Res
     names.sort();
     let ratios: Vec<f64> = names.iter().map(|name| lp.recipe[*name]).collect();
     let run = |counts: &[u32]| evaluate(node, &names, counts, resolve);
-    let allowed = failed(&lp);
-    let acceptable = |result: &BlendResult| result.ok && failed(result).is_subset(&allowed);
+    // 原来可算的硬项仍须可算；原配方已经待实测的岩相可继续待实测。
+    let keep_evaluated: HashSet<&str> = node
+        .specs
+        .iter()
+        .filter(|s| s.enabled && matches!(s.enforcement, Enforcement::Hard | Enforcement::Priced))
+        .filter(|s| {
+            lp.indicator_check
+                .iter()
+                .any(|c| c.indicator == s.indicator && c.evaluated_value.is_some())
+        })
+        .map(|s| s.indicator.as_str())
+        .collect();
+    let allowed = failed(&lp, &keep_evaluated);
+    let acceptable =
+        |result: &BlendResult| result.ok && failed(result, &keep_evaluated).is_subset(&allowed);
 
     let rounded = apportion(&ratios, total);
     let first = run(&rounded);
     let mut broken: Vec<String> = if first.ok {
-        failed(&first)
+        failed(&first, &keep_evaluated)
             .difference(&allowed)
             .map(|indicator| (*indicator).to_string())
             .collect()

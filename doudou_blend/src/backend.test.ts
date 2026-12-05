@@ -14,6 +14,19 @@ afterEach(() => {
 });
 
 describe("Backend 历史契约", () => {
+  it("历史缺测不把占位零当成混合实值，旧记录仍可读取真实的零", async () => {
+    const checks = ["S", "A", "V", "G", "Y", "M"].map((indicator) => ({ indicator, value: 0 }));
+    const incomplete = checks.map((check) => check.indicator === "V"
+      ? { ...check, method: "Unavailable", evaluated_value: null } : check);
+    const rows = [incomplete, checks].map((indicator_check, index) => ({
+      id: String(index), result: { indicator_check }, cost_cif: 1,
+    }));
+    vi.mocked(fetch).mockResolvedValue(Response.json(rows));
+    const records = await (await forceBackend()).listHistory();
+    expect(records[0].mixed).toBeNull();
+    expect(records[1].mixed?.v).toBe(0);
+  });
+
   it("Web 历史数量读取 PostgreSQL API", async () => {
     vi.mocked(fetch).mockResolvedValue(
       new Response('{"count":2}', {

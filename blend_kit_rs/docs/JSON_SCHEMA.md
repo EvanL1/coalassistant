@@ -1,6 +1,6 @@
 # 豆哥配煤 JSON API 契约
 
-最后更新：2026-11-17。`blend_kit::solve_json` 是命令行与 HTTP 服务端共用的
+最后更新：2026-12-04。`blend_kit::solve_json` 是命令行与 HTTP 服务端共用的
 JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
 
 ## 请求：`BlendRequest`
@@ -29,8 +29,9 @@ JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
 
 必填字段是 `coals`、`specs`、煤名、`props`、`fob` 和 `frt`。煤名必须唯一，
 数量须为正数，价格及指标须为非负有限数。不认识的字段一律忽略 —— 包括旧请求里的
-煤岩明细 `petrography`（反射率直方图 / μ、σ）：它已不是输入，岩相只按 `props.petro`
-这个标量按配比加权。
+煤岩明细 `petrography`。选中批次的反射率保存在 `props.rran`（随机反射率均值）、
+`props.petro_sd`（对应标准差）、`props.rmax`（最大反射率，仅记录），均沿用报告百分数刻度。
+旧商品规格 `props.petro` 可用于单煤计价。
 
 ### 合同判定
 
@@ -46,10 +47,14 @@ JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
 
 ### 混合指标与捣固强度
 
-硫、灰、水分按配比加权，标 `Linear`。挥发分、粘结、胶质层厚度和岩相的加权估算标 `ProvisionalLinear`。
+硫、灰、水分按配比加权，标 `Linear`。挥发分、粘结、胶质层厚度的加权估算标 `ProvisionalLinear`。
+配合煤岩相用各入配批次同批实测的 Rran 与标准差计算。以归一化质量配比 w 近似测点份额，
+μ = Σwᵢrᵢ，σ = √Σwᵢ[σᵢ² + (rᵢ−μ)²]。估算标为 `ReflectanceDistribution`。
+任何正份额缺任一输入则该项待实测，估值、判定值及该项扣款均为 null，硬合同总况为 `NeedsReview`。
+完整实测配方按方差约束求解；搜索上限内未确定最优时随配方提示，未找到可靠解时返回待判。
 配方强度基于混合 V/G/Y，通过捣固公式估算，标 `StampCharging`。求解使用同一模型执行合同。
 `coals[].props.CSR` 保留单煤记录，供估价和单煤采购条款使用。历史结果保留当时的计算方法。
-合同按 CSR 阶梯扣款时，求解器按实际捣固估值计算扣款，成本收敛容差为每吨 0.00001 元。边际配煤价值按最优配方处的切线估算，成本复核一致时提供。价格稳健性沿用同一套候选煤筛选规则。
+合同按 CSR 阶梯扣款时，求解器按实际捣固估值计算扣款，成本收敛容差为每吨 0.00001 元。边际配煤价值按最优配方处的切线估算，成本复核一致时提供。主配方的硬性或计价岩相可估算时，价格稳健性在具备同批实测对的煤中比较。主配方的岩相扣款待实测时，暂不比较备选配方的成本差。
 
 ## 响应：`BlendResult`
 
@@ -63,7 +68,7 @@ JSON 字符串边界；字段使用 Rust `serde` 默认的 `snake_case`。
 
 - `value`：配合煤的计算值；
 - `judged_value`：按合同截断/四舍五入后的判定值；
-- `method`：`Linear`、`ProvisionalLinear`、`StampCharging` 或 `Unavailable`（算不出）；`status` 见下；
+- `method`：`Linear`、`ProvisionalLinear`、`StampCharging`、`ReflectanceDistribution` 或 `Unavailable`（算不出）；`status` 见下；
 - `proxy_value`、`evaluated_value`：与 `value` 是同一个量，为兼容保留；
 - `uncertainty`、`model`：恒为 `null`，为兼容保留。
 

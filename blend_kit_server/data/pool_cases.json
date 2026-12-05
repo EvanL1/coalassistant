@@ -14,6 +14,25 @@
   ],
   "cases": [
     {
+      "name": "同批煤岩指标按分析编号整批取值，缺项和未关联都不从旧值补",
+      "master_coals": [
+        {"name":"甲","status":"verified","props":{"petro":0.01,"rran":0.7}},
+        {"name":"乙","status":"verified","props":{"petro":0.01,"rmax":1.1}},
+        {"name":"丙","status":"verified","props":{"petro":0.01,"petro_sd":0.01}},
+        {"name":"丁","status":"verified","props":{}}
+      ],
+      "user_coals": [],
+      "prefs": {
+        "甲":{"reflectance_assay":{"analysis_id":"a","rran":1.03,"petro_sd":0.07,"rmax":1.12}},
+        "乙":{"reflectance_assay":{"analysis_id":"b","rran":null,"petro_sd":0.0,"rmax":1.35},"props_override":{"rran":1}},
+        "丙":{"props_override":{"petro_sd":0.01}},
+        "丁":{"reflectance_assay":{"analysis_id":"","rran":1.01,"petro_sd":0.05}}
+      },
+      "expected":[["甲","ready"],["乙","ready"],["丙","ready"],["丁","ready"]],
+      "props":{"甲":{"petro":0.01,"rran":1.03,"petro_sd":0.07,"rmax":1.12},
+               "乙":{"petro":0.01,"petro_sd":0.0,"rmax":1.35},"丙":{"petro":0.01},"丁":{}}
+    },
+    {
       "name": "默认只有 verified 启用",
       "master_coals": [
         {"name": "甲一", "status": "verified", "props": {"S": 0.5, "A": 10}},

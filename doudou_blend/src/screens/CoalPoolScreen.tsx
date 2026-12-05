@@ -1,3 +1,5 @@
+import { AssayTable } from "../AssayTable";
+import { loadAssays } from "../assays";
 /**
  * 屏 2 - 煤池
  * 煤种列表 + 状态过滤 + 点击编辑 (CoalEditor)
@@ -226,6 +228,7 @@ export function CoalPoolScreen() {
           </button>
         </div>
       </div>
+      <AssayTable load={loadAssays} />
 
       <details
         className="card"
@@ -472,10 +475,10 @@ function CoalCard({
         </div>
       )}
 
-      {PROP_ORDER_BOTTOM.some((k) => coal.props[k] != null) && (
+      {PROP_ORDER_BOTTOM.some((k) => coal.props[k === "petro" ? "petro_sd" : k] != null) && (
         <div className="coal-props">
           {PROP_ORDER_BOTTOM.map((k) => {
-            const v = coal.props[k];
+            const v = coal.props[k === "petro" ? "petro_sd" : k];
             if (v == null)
               return (
                 <div key={k} className="coal-prop coal-prop-empty">

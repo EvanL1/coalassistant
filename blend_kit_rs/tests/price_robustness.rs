@@ -240,3 +240,47 @@ fn test_skipped_for_fixed_ratios_and_infeasible() {
     assert_eq!(result["ok"], false);
     assert!(result.get("price_robustness").is_none());
 }
+
+#[test]
+fn robust_alternative_preserves_evaluable_reflectance_contract() {
+    for petro in [
+        json!({"indicator":"petro","direction":"Upper","max":0.15}),
+        json!({"indicator":"petro","direction":"Upper","max":0.1,"enforcement":"Priced","penalty":{"reject":0.2,"tiers":[{"rate":100,"width":null}]}}),
+    ] {
+        let mut req = estimated_vs_quoted(1004.0);
+        req["specs"].as_array_mut().unwrap().push(petro);
+        req["coals"][0]["props"]["rran"] = json!(1.2);
+        req["coals"][0]["props"]["petro_sd"] = json!(0.1);
+        req["price_factor"]["extra_coals"][0]["props"]["rran"] = json!(1.2);
+        req["price_factor"]["extra_coals"][0]["props"]["petro_sd"] = json!(0.1);
+        let result = run(&req);
+        assert!(result["recipe"]["估"].as_f64().unwrap() > 0.49);
+        assert!(
+            result["price_robustness"]["robust"].is_null(),
+            "{}",
+            result["price_robustness"]["robust"]
+        );
+        req["coals"][1]["props"]["rran"] = json!(1.2);
+        req["coals"][1]["props"]["petro_sd"] = json!(0.1);
+        assert!(
+            run(&req)["price_robustness"]["robust"]["recipe"]["稳"]
+                .as_f64()
+                .unwrap()
+                > 0.49
+        );
+    }
+}
+
+#[test]
+fn pending_priced_base_does_not_publish_unpriced_cost_comparison() {
+    let mut req = estimated_vs_quoted(1004.);
+    req["specs"].as_array_mut().unwrap().push(json!({"indicator":"petro","direction":"Upper","max":0.1,"enforcement":"Priced","penalty":{"reject":0.2,"tiers":[{"rate":100,"width":null}]}}));
+    let result = run(&req);
+    assert_eq!(result["ok"], true);
+    assert!(result["price_robustness"]["robust"].is_null());
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("暂不比较备选配方成本")));
+}

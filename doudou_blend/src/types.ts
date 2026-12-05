@@ -10,6 +10,7 @@ export type EvaluationMethod =
   | "AffineCalibration"
   | "Histogram"
   | "Moments"
+  | "ReflectanceDistribution"
   | "Regression"
   | "Unavailable";
 export type EvaluationStatus =
@@ -713,7 +714,7 @@ export interface QuoteRecord {
   county?: string | null;
   fob: number;
   frt: number;
-  props: Partial<Record<IndicatorKey, number | null>>;
+  props: Partial<Record<IndicatorKey | "rran" | "petro_sd" | "rmax", number | null>>;
   changed: IndicatorKey[];
   estimate: number | null;
   points: number | null;

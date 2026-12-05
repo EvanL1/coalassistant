@@ -417,6 +417,7 @@ fn routes() -> Vec<RouteDef> {
         route(Public, Get, "/mcp/{key}", mcp_get),
         route(Session, Post, "/api/solve", solve),
         route(Session, Post, "/api/price", benchmarks::estimate),
+        route(Session, Get, "/api/coal-assays", coal_assays),
         route(Session, Get, "/api/coal-prices", coal_prices::list),
         route(
             Session,
@@ -804,6 +805,21 @@ async fn solve(request: Request<Body>) -> Response {
         output,
     )
         .into_response()
+}
+
+async fn coal_assays(State(state): State<AppState>) -> Response {
+    let pool = match require_database(&state) {
+        Ok(pool) => pool,
+        Err(response) => return *response,
+    };
+    let result = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT to_jsonb(sample) FROM (SELECT analysis_id, sample_name, sample_date, coal_use,
+         petro_sd, rran, rmax FROM coal_assay_samples) sample ORDER BY sample_date DESC, analysis_id"
+    ).fetch_all(pool).await;
+    match result {
+        Ok(rows) => ([(header::CACHE_CONTROL, "private, no-store")], Json(rows)).into_response(),
+        Err(error) => database_error(error),
+    }
 }
 
 async fn master(State(state): State<AppState>) -> Response {

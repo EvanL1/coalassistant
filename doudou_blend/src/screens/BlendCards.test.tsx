@@ -2,7 +2,7 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BlendResult, IndicatorCheck } from "../types";
-import { IndicatorCard } from "./BlendCards";
+import { IndicatorCard, isIndicatorPassing } from "./BlendCards";
 
 afterEach(cleanup);
 
@@ -230,4 +230,14 @@ describe("配方卡", () => {
     render(<RecipeCard result={result} coalTypes={new Map()} shovelTons={3} />);
     expect(screen.queryByText(/为凑成整铲/)).toBeNull();
   });
+});
+
+it("煤岩缺同批数据时显示待实测，不计入数值界内", () => {
+  const pending = check({ indicator: "petro", value: 0, evaluated_value: null,
+    judged_value: null, status: "Unverified", method: "Unavailable", max: 0.15 });
+  render(<IndicatorCard result={resultWith([pending], { quality_status: "NeedsReview" })} />);
+  const cell = within(cellOf("岩相"));
+  expect(cell.getByText("待实测")).toBeTruthy();
+  expect(cell.getByText("—")).toBeTruthy();
+  expect(isIndicatorPassing(pending)).toBe(false);
 });

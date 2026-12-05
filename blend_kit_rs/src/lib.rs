@@ -576,7 +576,7 @@ mod tests {
 
     // ===== 岩相: 八项里的一个普通指标 =====
 
-    /// 岩相按八项中的 petro 标量加权, 标为线性估算 (未验证)。
+    /// 旧岩相标量不能替代同一批次的一对实测值。
     #[test]
     fn test_petro_no_data_is_unverified() {
         let coals = vec![coal_from_tuple(
@@ -604,9 +604,13 @@ mod tests {
             .iter()
             .find(|check| check.indicator == "petro")
             .expect("应保留岩相指标状态");
-        assert_eq!(check.method, EvaluationMethod::ProvisionalLinear);
+        assert_eq!(check.method, EvaluationMethod::Unavailable);
         assert_eq!(check.status, EvaluationStatus::Unverified);
-        assert!(r.warnings.is_empty());
+        assert!(check.evaluated_value.is_none());
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("无煤岩") && w.contains("待实测")));
     }
 
     /// 负 margin 会反向放宽约束产出违约配比 → 必须拒绝请求.

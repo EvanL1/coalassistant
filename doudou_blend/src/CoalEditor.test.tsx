@@ -8,12 +8,15 @@ import { CoalEditor } from "./CoalEditor";
 import { setPenaltyTemplate } from "./penaltyStorage";
 
 const mocks = vi.hoisted(() => ({
+  loadAssays: vi.fn(),
   getCoalPref: vi.fn(),
   setCoalPref: vi.fn(),
   clearCoalPref: vi.fn(),
   recordCoalQuote: vi.fn(),
   removeUserCoal: vi.fn(),
 }));
+
+vi.mock("./assays", () => ({ loadAssays: mocks.loadAssays }));
 
 vi.mock("./storage", () => ({
   getCoalPref: mocks.getCoalPref,
@@ -44,6 +47,7 @@ afterEach(cleanup);
 
 beforeEach(() => {
   localStorage.clear();
+  mocks.loadAssays.mockReset().mockResolvedValue([]);
   mocks.getCoalPref.mockReset().mockReturnValue(null);
   mocks.setCoalPref.mockReset();
   mocks.clearCoalPref.mockReset();
@@ -213,5 +217,30 @@ describe("煤卡停用煤", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+});
+
+describe("煤岩化验批次", () => {
+  const old = { analysis_id: "TEST-WEB-A", rran: 1.0, petro_sd: 0.05, rmax: 1.1 };
+  const recent = { analysis_id: "TEST-WEB-B", rran: null, petro_sd: 0.1, rmax: 1.4 };
+
+  it("按不同分析编号切换同名煤样，整批替换并保留缺测", async () => {
+    mocks.getCoalPref.mockReturnValue({ reflectance_assay: old });
+    mocks.loadAssays.mockResolvedValue([old, recent].map((row) => ({
+      ...row, sample_name: "同名煤样", sample_date: "2000-01-01", coal_use: "主焦",
+    })));
+    render(<CoalEditor coal={coal} onClose={() => {}} />);
+    await screen.findByRole("option", { name: /同名煤样.*TEST-WEB-B/ });
+    fireEvent.change(screen.getByLabelText("本批煤岩化验"), { target: { value: recent.analysis_id } });
+    fireEvent.click(screen.getByText("保存"));
+    expect(savedPref().reflectance_assay).toEqual(recent);
+  });
+
+  it("清空分析编号时整批移除", () => {
+    mocks.getCoalPref.mockReturnValue({ reflectance_assay: old });
+    render(<CoalEditor coal={coal} onClose={() => {}} />);
+    fireEvent.change(screen.getByLabelText("本批煤岩化验"), { target: { value: "" } });
+    fireEvent.click(screen.getByText("保存"));
+    expect(savedPref()).toHaveProperty("reflectance_assay", undefined);
   });
 });

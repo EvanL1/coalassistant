@@ -437,6 +437,24 @@ describe("TodayScreen 只按估算价", () => {
 });
 
 describe("TodayScreen 指标体检行", () => {
+  it("按判定值统计合同数值界内项，计价超界和缺测均不计入页面和导出", async () => {
+    const result = makeResult(1_000, 3_700);
+    result.indicator_check = [
+      { indicator: "petro", label_zh: "岩相", value: 0.2, judged_value: 0.2, max: 0.1,
+        slack: -0.1, binding: false, status: "Unverified", method: "ReflectanceDistribution", penalty_per_ton: 10 },
+      { indicator: "S", label_zh: "硫", value: 1.09, judged_value: 1.0, max: 1.0,
+        binding: false, status: "TolerancePass" },
+      { indicator: "Y", label_zh: "胶质", value: 0.0, judged_value: null, min: 10,
+        binding: false, status: "Unverified", method: "Unavailable" },
+    ];
+    mocks.getBackend.mockResolvedValue({ solveJson: vi.fn().mockResolvedValue(JSON.stringify(result)) });
+    render(<TodayScreen onNavigate={vi.fn()} />);
+    expect(await screen.findByText("1/3 项数值界内")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "导出订单" }));
+    await waitFor(() => expect(mocks.writeText).toHaveBeenCalledTimes(1));
+    expect(mocks.writeText.mock.calls[0][0]).toContain("数值界内 1/3");
+  });
+
   it("计价指标显示扣款额而不是通过/未通过徽章", async () => {
     const result = makeResult(1_000, 3_700);
     result.indicator_check = [

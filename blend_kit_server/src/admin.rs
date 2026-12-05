@@ -54,14 +54,19 @@ async fn measured_history(pool: &PgPool, username: &str) -> Result<Vec<MeasuredR
         .collect()
 }
 
-/// 结果里某项指标的混合值 (indicator_check[].value).
+/// 新结果使用有效数值，旧历史记录只有 value。
 fn indicator_value(result: &Value, indicator: &str) -> Option<f64> {
-    result
+    let check = result
         .get("indicator_check")?
         .as_array()?
         .iter()
-        .find(|check| check.get("indicator").and_then(Value::as_str) == Some(indicator))?
-        .get("value")?
+        .find(|check| check.get("indicator").and_then(Value::as_str) == Some(indicator))?;
+    if check.get("method").and_then(Value::as_str) == Some("Unavailable") {
+        return None;
+    }
+    check
+        .get("evaluated_value")
+        .or_else(|| check.get("value"))?
         .as_f64()
 }
 
@@ -127,6 +132,11 @@ mod tests {
         assert_eq!((obs.s, obs.m, obs.csr_measured), (0.6, 9.0, 68.0));
         let partial = json!({ "indicator_check": [{ "indicator": "S", "value": 0.6 }] });
         assert!(csr_observation(&partial, 68.0).is_none());
+        let mut missing = full;
+        missing["indicator_check"][2] = json!({
+            "indicator":"V", "method":"Unavailable", "value":0.0, "evaluated_value":null
+        });
+        assert!(csr_observation(&missing, 68.0).is_none());
     }
 
     #[test]

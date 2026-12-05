@@ -1,7 +1,9 @@
 //! 配煤求解器.
 //!
-//! 合同与验算共用指标公式。捣固 CSR 合同界反解为 M40 线性约束，其余指标按配比加权。
+//! 合同与验算共用指标公式。捣固 CSR 在 M40 空间约束，岩相用各入配批次的全方差计算。
 
+mod reflectance;
+pub(crate) use reflectance::SEARCH_NOTE as REFLECTANCE_SEARCH_NOTE;
 mod stamp_pricing;
 
 use crate::model::*;
@@ -156,7 +158,9 @@ fn solve_internal(request: &BlendRequest, diagnose: bool) -> BlendResult {
         .iter()
         .filter(|spec| matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced))
         .flat_map(|spec| {
-            if spec.indicator == "CSR" {
+            if spec.indicator == "petro" {
+                vec![]
+            } else if spec.indicator == "CSR" {
                 vec!["V", "G", "Y"]
             } else {
                 vec![spec.indicator.as_str()]
@@ -232,6 +236,7 @@ fn solve_internal(request: &BlendRequest, diagnose: bool) -> BlendResult {
         .iter()
         .find(|spec| {
             matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced)
+                && spec.indicator != "petro"
                 && !formulas.contains_key(&spec.indicator)
         })
         .copied()
@@ -739,7 +744,7 @@ fn build_lp(
     let bounded: Vec<&Spec> = specs
         .iter()
         .enumerate()
-        .filter(|(index, _)| Some(*index) != relaxed)
+        .filter(|(index, spec)| Some(*index) != relaxed && spec.indicator != "petro")
         .map(|(_, spec)| *spec)
         .collect();
 
@@ -883,32 +888,59 @@ fn solve_once(
     let (problem, blocks) =
         build_lp(coals, specs, request, formulas, None).ok_or(LpFailure::Infeasible)?;
     let stamp_block = blocks.iter().find(|block| block.indicator == "CSR");
-    let (solution, objective, tightened) = if let Some(block) = stamp_block {
-        let spec = specs
-            .iter()
-            .find(|s| s.indicator == "CSR")
-            .ok_or(LpFailure::Infeasible)?;
-        stamp_pricing::solve(
+    let solve_base = |problem: &LpProblem| {
+        if let Some(block) = stamp_block {
+            let spec = specs
+                .iter()
+                .find(|s| s.indicator == "CSR")
+                .ok_or(LpFailure::Infeasible)?;
+            stamp_pricing::solve(
+                problem,
+                block,
+                spec,
+                &formulas["CSR"],
+                request.truncate_decimal,
+            )
+        } else {
+            problem.solve()
+        }
+    };
+    let petro = specs.iter().copied().find(|spec| {
+        spec.indicator == "petro"
+            && matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced)
+    });
+    let mut warnings = warnings;
+    let select_grain = |ratios: &[f64]| output_grain(specs, request, formulas, ratios, coals);
+    let (solution, objective, tightened) = if let Some(spec) = petro {
+        let grain = |ratios: &[f64]| select_grain(ratios).unwrap_or(OUTPUT_RATIO_TOLERANCE);
+        reflectance::solve(
             &problem,
-            block,
+            coals,
             spec,
-            &formulas["CSR"],
-            request.truncate_decimal,
+            request,
+            &solve_base,
+            &grain,
+            &mut warnings,
         )?
     } else {
-        problem.solve()?
+        solve_base(&problem)?
     };
     let ratios = solution[..count].to_vec();
     // 输出配方的占比门槛: 截掉零头会让配方判不达标时, 把达标所需的零头煤留在配方里.
     // 收紧重解挤出来的解连完整的都判不达标, 就不算解出; 首次求解的照旧走下面的 Hard 复核.
-    let grain = match output_grain(specs, request, formulas, &ratios) {
+    let grain = match select_grain(&ratios) {
         Some(grain) => grain,
         None if tightened || stamp_block.is_some() => {
             return Err(LpFailure::Numerical("解按输出配方复核不达标".into()));
         }
         None => OUTPUT_RATIO_TOLERANCE,
     };
-    let penalty_by_indicator = read_back_penalties(&blocks, &solution);
+    let mut penalty_by_indicator = read_back_penalties(&blocks, &solution);
+    if let Some(spec) = petro.filter(|s| s.enforcement == Enforcement::Priced) {
+        if let Some(sigma) = reflectance::sigma(coals, &ratios, grain) {
+            penalty_by_indicator.insert("petro".into(), reflectance::penalty(spec, sigma, request));
+        }
+    }
     let mut result = assemble_result(
         coals,
         specs,
@@ -928,7 +960,8 @@ fn solve_once(
         .filter(|spec| {
             result.indicator_check.iter().any(|check| {
                 check.indicator == spec.indicator
-                    && (check.status == EvaluationStatus::Fail || check.evaluated_value.is_none())
+                    && (check.status == EvaluationStatus::Fail
+                        || (check.evaluated_value.is_none() && spec.indicator != "petro"))
             })
         })
         .map(|spec| label_zh(&spec.indicator).to_string())
@@ -938,7 +971,12 @@ fn solve_once(
     }
     // 配煤价值给煤价对比卡与价格稳健性 (挑离入选最近的煤) 用; 两者都不要时不多解一次 LP,
     // 结果与以前逐字节一致.
-    if request.price_factor.is_some() || request.price_robustness.is_some() {
+    if (request.price_factor.is_some() || request.price_robustness.is_some())
+        && (petro.is_none()
+            || coals
+                .iter()
+                .all(|coal| reflectance::moments(coal).is_none()))
+    {
         let priced_m40 = stamp_block.map(|_| formulas["CSR"].proxy_value(&ratios));
         result.blend_values = blend_values(specs, request, coals, extras, objective, priced_m40);
     }
@@ -958,15 +996,30 @@ fn output_grain(
     request: &BlendRequest,
     formulas: &HashMap<String, MetricFormula>,
     ratios: &[f64],
+    coals: &[&Coal],
 ) -> Option<f64> {
+    // 用户显式指定了正配比下限，该煤便不是可丢弃的求解残差。
+    let default_grain = coals
+        .iter()
+        .zip(ratios)
+        .filter(|(coal, ratio)| {
+            **ratio > 0.0
+                && request
+                    .min_ratios
+                    .get(&coal.name)
+                    .is_some_and(|floor| *floor > 0.0)
+        })
+        .fold(OUTPUT_RATIO_TOLERANCE, |grain, (_, ratio)| {
+            grain.min(ratio.next_down())
+        });
     let fails = |grain: f64| output_recipe_fails(specs, request, formulas, ratios, grain);
-    if !fails(OUTPUT_RATIO_TOLERANCE) {
-        return Some(OUTPUT_RATIO_TOLERANCE);
+    if !fails(default_grain) {
+        return Some(default_grain);
     }
     let mut dust: Vec<f64> = ratios
         .iter()
         .copied()
-        .filter(|ratio| *ratio > 0.0 && *ratio <= OUTPUT_RATIO_TOLERANCE)
+        .filter(|ratio| *ratio > 0.0 && *ratio <= default_grain)
         .collect();
     dust.sort_by(|left, right| right.total_cmp(left));
     // 门槛取"刚好小于这份零头", 它和比它大的都留下.
@@ -999,6 +1052,7 @@ fn output_recipe_fails(
     specs
         .iter()
         .filter(|spec| matches!(spec.enforcement, Enforcement::Hard | Enforcement::Priced))
+        .filter(|spec| spec.indicator != "petro")
         .any(|spec| {
             let Some(value) = formulas
                 .get(&spec.indicator)
@@ -1225,7 +1279,7 @@ fn assemble_result(
     let used_formulas = if !formulas.contains_key("CSR")
         || specs
             .iter()
-            .any(|spec| !formulas.contains_key(&spec.indicator))
+            .any(|spec| spec.indicator != "petro" && !formulas.contains_key(&spec.indicator))
     {
         build_formulas(&used_coals)
     } else {
@@ -1238,17 +1292,40 @@ fn assemble_result(
             .iter()
             .find(|spec| spec.indicator == indicator)
             .copied();
-        let (formula, ratios) = match (formulas.get(indicator), spec) {
-            (Some(formula), _) => (Some(formula), ratios),
-            (None, Some(_)) => (used_formulas.get(indicator), used_ratios.as_slice()),
-            (None, None) if indicator == "CSR" => {
-                (used_formulas.get(indicator), used_ratios.as_slice())
-            }
-            (None, None) => continue,
+        let (evaluated, method, verified, proxy) = if indicator == "petro" {
+            let value = reflectance::sigma(coals, ratios, grain);
+            (
+                value,
+                EvaluationMethod::ReflectanceDistribution,
+                false,
+                value,
+            )
+        } else {
+            let (formula, ratios) = match (formulas.get(indicator), spec) {
+                (Some(formula), _) => (Some(formula), ratios),
+                (None, Some(_)) => (used_formulas.get(indicator), used_ratios.as_slice()),
+                (None, None) if indicator == "CSR" => {
+                    (used_formulas.get(indicator), used_ratios.as_slice())
+                }
+                (None, None) => continue,
+            };
+            let value = formula.and_then(|f| f.evaluate(ratios));
+            let proxy = formula.and_then(|f| {
+                if f.method == EvaluationMethod::StampCharging {
+                    value
+                } else {
+                    Some(f.proxy_value(ratios))
+                }
+            });
+            (
+                value,
+                formula.map_or(EvaluationMethod::Unavailable, |f| f.method),
+                formula.is_some_and(|f| f.verified),
+                proxy,
+            )
         };
-        let evaluated = formula.and_then(|f| f.evaluate(ratios));
-        let (Some(formula), Some(evaluated)) = (formula, evaluated) else {
-            if spec.is_some() || formula.is_some() {
+        let Some(evaluated) = evaluated else {
+            if spec.is_some() || method != EvaluationMethod::Unavailable {
                 indicator_check.push(IndicatorCheck {
                     indicator: indicator.into(),
                     label_zh: label_zh(indicator).into(),
@@ -1269,12 +1346,7 @@ fn assemble_result(
             }
             continue;
         };
-        let proxy = if formula.method == EvaluationMethod::StampCharging {
-            evaluated
-        } else {
-            formula.proxy_value(ratios)
-        };
-        let mut outcome = check_value(evaluated, spec, request.truncate_decimal, formula.verified);
+        let mut outcome = check_value(evaluated, spec, request.truncate_decimal, verified);
         // 计价指标超合同界是预期行为(已折算成扣款), 只要未越拒收线就不判 Fail.
         // 拒收线本身是 LP 硬约束; 验算走的是用户给的配比, 没有 LP 把关, 故这里显式复核.
         //
@@ -1287,7 +1359,11 @@ fn assemble_result(
                 && outcome.status == EvaluationStatus::Fail
                 && within_reject(spec, evaluated, request.truncate_decimal)
             {
-                outcome.status = EvaluationStatus::TolerancePass;
+                outcome.status = if indicator == "petro" {
+                    EvaluationStatus::Unverified
+                } else {
+                    EvaluationStatus::TolerancePass
+                };
             }
         }
         indicator_check.push(IndicatorCheck {
@@ -1298,11 +1374,11 @@ fn assemble_result(
             max: spec.and_then(|item| item.max),
             slack: outcome.slack,
             binding: outcome.binding,
-            proxy_value: Some(proxy),
+            proxy_value: proxy,
             evaluated_value: Some(evaluated),
             judged_value: Some(outcome.judged),
             uncertainty: None,
-            method: formula.method,
+            method,
             status: outcome.status,
             model: None,
             penalty_per_ton: penalty_by_indicator.get(indicator).copied(),
@@ -1344,6 +1420,38 @@ fn assemble_result(
             result
                 .warnings
                 .push("捣固 CSR 超出公式适用范围，不能据此判定强度".into());
+        }
+    }
+    if result
+        .indicator_check
+        .iter()
+        .any(|c| c.method == EvaluationMethod::ReflectanceDistribution)
+    {
+        result
+            .warnings
+            .push("配煤反射率标准差按质量配比近似测点比例估算，最终以配煤样实测为准".into());
+    }
+    if let Some(spec) = specs.iter().find(|s| s.indicator == "petro") {
+        if result
+            .indicator_check
+            .iter()
+            .any(|c| c.indicator == "petro" && c.evaluated_value.is_none())
+        {
+            let missing: Vec<_> = used_coals
+                .iter()
+                .filter(|coal| reflectance::moments(coal).is_none())
+                .map(|coal| coal.name.as_str())
+                .collect();
+            let pricing = if spec.enforcement == Enforcement::Priced {
+                "；该项扣款待定，合计未包含"
+            } else {
+                ""
+            };
+            result.warnings.push(format!(
+                "{} 缺同批次 Rran 或反射率标准差，配煤岩相待实测{}",
+                missing.join("、"),
+                pricing
+            ));
         }
     }
     finalize_quality_status(&mut result, specs);
@@ -1421,6 +1529,13 @@ fn evaluate_fixed(
         .iter()
         .filter(|spec| spec.enforcement == Enforcement::Priced)
     {
+        if spec.indicator == "petro" {
+            if let Some(value) = reflectance::sigma(kept, &ratios, 0.0) {
+                penalty_by_indicator
+                    .insert("petro".into(), reflectance::penalty(spec, value, request));
+            }
+            continue;
+        }
         let (Some(formula), Some(penalty)) = (formulas.get(&spec.indicator), &spec.penalty) else {
             continue;
         };
@@ -1448,7 +1563,7 @@ fn evaluate_fixed(
         request,
         formulas,
         &ratios,
-        OUTPUT_RATIO_TOLERANCE,
+        0.0,
         &penalty_by_indicator,
         warnings,
     )
@@ -1556,8 +1671,8 @@ impl LpProblem {
     /// 把复核没过的行的界往里收一丝重解, 复核仍按原始界做. 夹 0 + 归一化会把顶格行的
     /// 残差放大几倍 (实测 2.9e-8 → 1.27e-7, 越过放行量 1.19e-7), 直接丢解会把严格可行的
     /// 合同报成"约束冲突". 只收复核没过的行: 每种煤系数都正好等于界的行恒成立
-    /// (等价于 `Σ0·x ≤ 0`), 收一丝就变恒不成立, 整份可行的合同会被拖死 —— 全池岩相取
-    /// 同一个占位值是生产数据的常态. 收紧只在这条失败路上发生, 一次就过复核的正常求解
+    /// (等价于 `Σ0·x ≤ 0`), 收一丝就变恒不成立, 整份可行的合同会被拖死 —— 同一规格的煤可能在
+    /// 某一指标上全都等于合同界. 收紧只在这条失败路上发生, 一次就过复核的正常求解
     /// 结果不变.
     fn solve_with_duals(&self, c: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64>, bool), LpFailure> {
         debug_assert!(

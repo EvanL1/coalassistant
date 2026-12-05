@@ -195,7 +195,7 @@ fn test_invalid_quantity_and_duplicate_names_are_rejected() {
 }
 
 #[test]
-fn test_hard_petro_scalar_does_not_require_detail_input() {
+fn test_hard_petro_scalar_keeps_coal_pending_assay() {
     let result = solve(json!({
         "coals": [coal("标量岩相煤", 2.0, 10.0, 80.0, 1000.0)],
         "specs": [{
@@ -216,12 +216,14 @@ fn test_hard_petro_scalar_does_not_require_detail_input() {
         .iter()
         .find(|check| check["indicator"] == "petro")
         .unwrap();
-    assert_eq!(petro["method"], "ProvisionalLinear");
+    assert_eq!(petro["method"], "Unavailable");
+    assert_eq!(result["quality_status"], "NeedsReview");
+    assert!(petro["evaluated_value"].is_null());
     assert_eq!(petro["status"], "Unverified");
 }
 
 /// 煤岩明细 (`petrography`: 反射率直方图 / μ、σ) 已不是输入: 旧请求里带着它也照常求解,
-/// 与其他不认识的字段一样被忽略, 岩相只按八项里的 `petro` 标量加权.
+/// 与其他不认识的字段一样被忽略；旧商品规格也不参与配合煤方差。
 #[test]
 fn test_legacy_petrography_input_is_ignored() {
     let request = |with_detail: bool| {

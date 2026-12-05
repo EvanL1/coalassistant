@@ -190,6 +190,8 @@ fn pick_block_reason(coal: &ResolvedCoal) -> Option<&'static str> {
     readiness_reason(forced, coal.entry)
 }
 
+const BATCH_KEYS: [&str; 3] = ["rran", "petro_sd", "rmax"];
+
 fn valid_number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|x| x.is_finite() && *x >= 0.0)
 }
@@ -229,6 +231,9 @@ fn resolve_coal<'a>(entry: &'a Value, name: &str, pref: Option<&Value>) -> Resol
         None => invalid = true,
         Some(base) => {
             for (key, value) in base {
+                if BATCH_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
                 if !INDICATORS.contains(&key.as_str()) {
                     invalid = true;
                 } else if !value.is_null() {
@@ -248,6 +253,9 @@ fn resolve_coal<'a>(entry: &'a Value, name: &str, pref: Option<&Value>) -> Resol
             None => invalid = true,
             Some(map) => {
                 for (key, value) in map {
+                    if BATCH_KEYS.contains(&key.as_str()) {
+                        continue;
+                    }
                     if !INDICATORS.contains(&key.as_str()) {
                         invalid = true;
                         continue;
@@ -264,6 +272,18 @@ fn resolve_coal<'a>(entry: &'a Value, name: &str, pref: Option<&Value>) -> Resol
                         overridden.push(key.clone());
                     }
                 }
+            }
+        }
+    }
+
+    if let Some(assay) = field("reflectance_assay").filter(|a| {
+        a["analysis_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    }) {
+        for key in BATCH_KEYS {
+            if let Some(value) = valid_number(&assay[key]) {
+                props.insert(key.into(), json!(value));
             }
         }
     }

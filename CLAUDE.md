@@ -7,15 +7,16 @@ Claude Code, droid, Codex and others all read the same text — edit this file o
 
 豆哥配煤 (Doudou Blend) — a coking-coal blend optimizer. It takes a pool of coals (each with 8 quality
 indicators + an FOB/FRT price split) plus quality specs, and solves a linear program for the cheapest blend
-ratio that satisfies every constraint. Ships as a browser web app: a React frontend against a Rust HTTP
-server.
+ratio that satisfies every constraint. The web app uses a React frontend and a Rust HTTP server. The Windows offline app embeds the
+same solver in a Tauri process and stores editable coal data in a local SQLite file.
 
-## Repository layout (two independent Rust crates — NOT a cargo workspace)
+## Repository layout (independent Rust crates, no Cargo workspace)
 
 | Path | Crate / package | Role |
 |------|-----------------|------|
 | `blend_kit_rs/` | `blend_kit` | Pure LP core. Clarabel solver, embedded master data. Zero web deps. |
 | `blend_kit_server/` | `blend_kit_server` | Axum HTTP server. Serves `/api/*`, PostgreSQL persistence, auth. Depends on `blend_kit` by path. |
+| `doudou_blend/src-tauri/` | `doudou-desktop` | Windows 离线程序、本地 SQLite 和原生文件对话框。 |
 | `doudou_blend/src/` | (npm) `doudou_blend` | React 19 + TypeScript + Vite frontend. |
 
 Each crate has its own `Cargo.toml` and `Cargo.lock`; build them from inside their own directory.
@@ -25,10 +26,14 @@ leftover of the removed Tauri/SQLite backend; nothing reads it.
 
 ## Architecture — the parts that span files
 
-**One algorithm, two callers.** The entire core is reached through a single string-in/string-out function,
+**One solver for web, MCP and desktop.** The entire core is reached through a single string-in/string-out function,
 `blend_kit::solve_json(&str) -> String` (`blend_kit_rs/src/lib.rs`). It is invoked:
 - directly in tests/examples and the `blend` CLI,
-- by the server (`POST /api/solve`, and the MCP tools).
+- by the server (`POST /api/solve`, and the MCP tools),
+- by the desktop `solve` command directly in process.
+
+桌面入口在 `doudou_blend/src/desktop/`，与网页分别打包。仅新建 SQLite 库时从内置 Master 初始化。
+煤库表格与外部 SQLite 编辑器操作同一份文件；操作与构建命令见 `doudou_blend/README.md`。
 
 Keeping every boundary at "JSON string in, JSON string out" is what keeps the core independent of transport.
 Don't add typed cross-boundary APIs; extend the JSON request/result shapes instead.

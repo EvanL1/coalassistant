@@ -12,7 +12,7 @@ export interface QuoteItemInput {
   province?: string;
   city?: string;
   county?: string;
-  props: Partial<Record<IndicatorKey, number | null>>;
+  props: Partial<Record<IndicatorKey | "rran" | "petro_sd" | "rmax", number | null>>;
   changed: IndicatorKey[];
 }
 

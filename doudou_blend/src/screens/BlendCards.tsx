@@ -28,6 +28,7 @@ const EVALUATION_METHOD_LABEL: Record<EvaluationMethod, string> = {
   AffineCalibration: "仿射校准",
   Histogram: "直方图复验",
   Moments: "统计矩复验",
+  ReflectanceDistribution: "同批 Rran 与标准差估算",
   Regression: "回归预测",
   Unavailable: "无法评估",
 };
@@ -41,8 +42,11 @@ function evaluationStatus(check: IndicatorCheck): EvaluationStatus {
 }
 
 export function isIndicatorPassing(check: IndicatorCheck): boolean {
-  const status = evaluationStatus(check);
-  return status !== "Fail" && check.method !== "Unavailable";
+  if (check.method === "Unavailable" || evaluationStatus(check) === "Fail") return false;
+  // 计价项超过合同值仍可按条款结算；摘要统计的是判定值是否在合同数值界内。
+  const value = check.judged_value ?? check.evaluated_value ?? check.value;
+  return Number.isFinite(value) && (check.min == null || value >= check.min)
+    && (check.max == null || value <= check.max);
 }
 
 export function isContractIndicator(check: IndicatorCheck): boolean {
@@ -206,8 +210,8 @@ export function IndicatorCard({ result }: { result: BlendResult }) {
           const judgedValue = ic.judged_value ?? rawValue;
           const proxyValue = ic.proxy_value;
           const method = ic.method ?? "Linear";
-          const unavailable =
-            method === "Unavailable" && ic.evaluated_value == null;
+          const unavailable = method === "Unavailable";
+          const pricedOutside = ic.penalty_per_ton != null && !unavailable && !isIndicatorPassing(ic);
           let rangeStr = "—";
           if (ic.min != null && ic.max != null)
             rangeStr = `${ic.min}-${ic.max}`;
@@ -220,7 +224,7 @@ export function IndicatorCard({ result }: { result: BlendResult }) {
                 <div className="indicator-value">
                   {unavailable ? "—" : formatTrueValue(rawValue, judgedValue)}
                 </div>
-                {ic.penalty_per_ton != null && ic.penalty_per_ton > 1e-6 ? (
+                {!unavailable && ic.penalty_per_ton != null && ic.penalty_per_ton > 1e-6 ? (
                   <span className="indicator-penalty">
                     扣 {ic.penalty_per_ton.toFixed(2)} 元/吨
                   </span>
@@ -228,13 +232,14 @@ export function IndicatorCard({ result }: { result: BlendResult }) {
                   <span
                     className={`evaluation-pill evaluation-${status.toLowerCase()}`}
                   >
-                    {EVALUATION_STATUS_LABEL[status]}
+                    {unavailable ? (key === "petro" ? "待实测" : "无法判定")
+                      : pricedOutside && !violated ? "超合同界" : EVALUATION_STATUS_LABEL[status]}
                   </span>
                 )}
               </div>
               {/* 大字是真实值; 合同按判定规则取舍后的值不同时, 另起一行说明按多少算. */}
               {unavailable ? (
-                <div className="indicator-meta">缺少可用指标或评估输入</div>
+                <div className="indicator-meta">{key === "petro" ? "参配煤缺同批 Rran 或标准差 S" : "缺少可用指标或评估输入"}</div>
               ) : (
                 !sameValue(rawValue, judgedValue) &&
                 formatTrueValue(rawValue, judgedValue) !== formatIndicatorValue(judgedValue) && (
@@ -252,7 +257,7 @@ export function IndicatorCard({ result }: { result: BlendResult }) {
               </div>
               <div className="indicator-meta indicator-method">
                 {EVALUATION_METHOD_LABEL[method]}
-                {proxyValue != null &&
+                {!unavailable && proxyValue != null &&
                 Math.abs(proxyValue - rawValue) > 0.000001
                   ? ` · 代理 ${formatIndicatorValue(proxyValue)}`
                   : ""}

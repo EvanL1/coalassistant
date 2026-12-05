@@ -89,13 +89,19 @@ export interface QuotedCoal {
  * 价格因子照带, 核心据此给出每种煤的 报价 − 估价 (coal_values[].gap).
  */
 export function quoteRequest(base: BlendBase, quoted: QuotedCoal[]): BlendRequest {
+  const coals = quoted.flatMap((item) => {
+    const coal = toEstimateCoal(item.coal, item.purchaseTerms);
+    if (!coal || !Number.isFinite(item.fob) || item.fob <= 0) return [];
+    return [{ ...coal, props: { ...coal.props, ...item.props }, fob: item.fob, frt: item.frt }];
+  });
+  return pricedRequest(base, coals);
+}
+
+/** 已取得本批出厂价时，网页询价与离线煤库使用同一计价口径。 */
+export function pricedRequest(base: BlendBase, coals: Coal[]): BlendRequest {
   return {
     ...requestBase(base),
-    coals: quoted.flatMap((item) => {
-      const coal = toEstimateCoal(item.coal, item.purchaseTerms);
-      if (!coal || !Number.isFinite(item.fob) || item.fob <= 0) return [];
-      return [{ ...coal, props: { ...coal.props, ...item.props }, fob: item.fob, frt: item.frt }];
-    }),
+    coals,
     price_factor: { ...base.priceFactor, extra_coals: [], estimate_unpriced: false },
   };
 }
