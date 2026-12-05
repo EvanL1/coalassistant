@@ -69,6 +69,10 @@ function toForm(
   };
 }
 
+function batchValues({ analysis_id, coal_use, rran, petro_sd, rmax }: AssaySummary) {
+  return { analysis_id, coal_use, rran, petro_sd, rmax };
+}
+
 function parseNumOrNull(s: string): number | null {
   return numberOrNull(s, "indicator");
 }
@@ -90,7 +94,14 @@ export function CoalEditor({
   useEffect(() => {
     let active = true;
     loadAssays().then((rows) => {
-      if (active) setAssays(rows);
+      if (!active) return;
+      const raw = rows.filter(row => row.coal_use === "原料煤");
+      setAssays(raw);
+      setForm(current => {
+        if (!current.assay) return current;
+        const match = raw.find(row => row.analysis_id === current.assay?.analysis_id);
+        return { ...current, assay: match && batchValues(match) };
+      });
     }).catch((error: unknown) => {
       if (active) setAssayError(errorMessage(error));
     });
@@ -266,16 +277,13 @@ export function CoalEditor({
                 value={form.assay?.analysis_id ?? ""}
                 onChange={(e) => {
                   const selected = assays.find((row) => row.analysis_id === e.target.value);
-                  const assay = selected && {
-                    analysis_id: selected.analysis_id, rran: selected.rran,
-                    petro_sd: selected.petro_sd, rmax: selected.rmax,
-                  };
+                  const assay = selected && batchValues(selected);
                   setForm({ ...form, assay });
                 }}
               >
                 <option value="">未关联批次</option>
                 {form.assay && !assays.some((r) => r.analysis_id === form.assay?.analysis_id) && (
-                  <option value={form.assay.analysis_id}>{form.assay.analysis_id}</option>
+                  <option disabled value={form.assay.analysis_id}>{form.assay.analysis_id}（待核对）</option>
                 )}
                 {assays.map((r) => <option key={r.analysis_id} value={r.analysis_id}>
                   {r.sample_name} · {r.sample_date} · {r.analysis_id}
@@ -283,7 +291,7 @@ export function CoalEditor({
               </select>
             </label>
             {assayError && <div className="edit-input-error">化验批次读取失败：{assayError}</div>}
-            {form.assay && <div className="indicator-meta">
+            {form.assay?.coal_use === "原料煤" && <div className="indicator-meta">
               Rran {form.assay.rran ?? "—"}% · 标准差 S {form.assay.petro_sd ?? "—"} · Rmax {form.assay.rmax ?? "—"}%
             </div>}
             {INDICATOR_ORDER.filter((k) => k !== "petro").map((k) => (

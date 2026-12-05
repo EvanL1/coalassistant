@@ -154,7 +154,7 @@ PostgreSQL through `GET/PUT /api/storage` after login.
 
 **估价与询价精算.** 求解默认全按估价: `domain/resolvedCoal.ts` 的 `toEstimateCoal` 与 `today.rs` 都不读
 master 或偏好里的价格键, 启用煤放进 `price_factor.extra_coals`, `coals: []`, 打开 `estimate_unpriced`.
-唯一例外是今日页「询价精算」: 用户当场填几种煤的出厂价与运费, 只用填了出厂价的煤求解 (至少两种),
+唯一例外是今日页「询价精算」: 用户当场填几种煤的出厂价与运费, 只用出厂价和运费齐全的煤求解 (至少两种), 未填运费显示「运费待询」, 随本批存档保留空值,
 按到厂价 = 出厂价 + 运费计算. 当场改的指标只进本次请求与存档, 询价不进煤池、不写本地或云端偏好、不跨次沿用;
 下次进入时输入为空, 最近询价只作 placeholder. 每次精算按批存档到 `coal_quotes`, 同一会话后一次覆盖前一次.
 存档估价由 `blend_kit_server/src/quotes.rs` 按这批指标与当天基准重算, 运费不进估价; 没匹配基准记 NULL,

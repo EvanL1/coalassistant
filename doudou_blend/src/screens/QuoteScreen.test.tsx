@@ -62,7 +62,8 @@ function deferred<T>() {
 }
 function input(name: string) { return screen.getByLabelText(name) as HTMLInputElement; }
 function fill(name: string, value: string) { fireEvent.change(input(name), { target: { value } }); }
-function priceBoth() { fill("甲 出厂价", "2150"); fill("乙 出厂价", "1980"); }
+function freightBoth() { fill("甲 运费", "0"); fill("乙 运费", "0"); }
+function priceBoth() { freightBoth(); fill("甲 出厂价", "2150"); fill("乙 出厂价", "1980"); }
 async function open(todayResult = result()) {
   const back = vi.fn();
   const view = render(<QuoteScreen todayResult={todayResult} onBack={back} />);
@@ -87,6 +88,52 @@ beforeEach(() => {
   vi.spyOn(crypto, "randomUUID").mockReturnValue("00000000-0000-4000-8000-000000000001");
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it("网页保持打开时重新核实批次，报告重分类或取不到时不沿用旧测值", async () => {
+  const selected = { analysis_id: "TEST-BATCH", coal_use: "原料煤", rran: 1, petro_sd: .04, rmax: 1.1 };
+  mocks.prefs = { 甲: { reflectance_assay: selected } };
+  let report = { ...selected, rran: 1.2, petro_sd: .08 };
+  let connected = true;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    if (!connected) throw new Error("离线");
+    return new Response(JSON.stringify([report]), { status: 200 });
+  });
+  const measured = (call: number, estimated: boolean) => {
+    const request = JSON.parse(mocks.solve.mock.calls[call][0]);
+    const coals = estimated ? request.price_factor.extra_coals : request.coals;
+    return coals.find((c: { name: string }) => c.name === "甲").props;
+  };
+  const expectMissing = (props: object) => {
+    for (const key of ["rran", "petro_sd", "rmax"]) expect(props).not.toHaveProperty(key);
+  };
+  render(<TodayScreen onNavigate={vi.fn()} />);
+  await screen.findByText("今日配方");
+  expect(measured(0, true)).toMatchObject({ rran: 1.2, petro_sd: .08 });
+  report = { ...report, coal_use: "配煤" };
+  await act(async () => { emit("prefs_changed"); });
+  await waitFor(() => expect(mocks.solve).toHaveBeenCalledTimes(2));
+  expectMissing(measured(1, true));
+
+  fireEvent.click(screen.getByRole("button", { name: "询价精算" }));
+  await screen.findByLabelText("添加煤");
+  priceBoth();
+  report = { ...report, coal_use: "原料煤", rran: 1.3 };
+  fireEvent.click(screen.getByRole("button", { name: "精算" }));
+  await screen.findByRole("region", { name: "精算结果" });
+  expect(measured(2, false)).toMatchObject({ rran: 1.3 });
+  expect(mocks.archive.mock.lastCall?.[1].find((c: { name: string }) => c.name === "甲").props.rran).toBe(1.3);
+
+  for (const lookup of ["reclassified", "failed"]) {
+    report = { ...report, coal_use: "配煤" };
+    connected = lookup === "reclassified";
+    fill("甲 运费", connected ? "50" : "51");
+    fireEvent.click(screen.getByRole("button", { name: "精算" }));
+    await screen.findByRole("region", { name: "精算结果" });
+    expectMissing(measured(mocks.solve.mock.calls.length - 1, false));
+    expectMissing(mocks.archive.mock.lastCall?.[1].find((c: { name: string }) => c.name === "甲").props);
+  }
+  expect(fetch).toHaveBeenCalledWith("/api/coal-assays", expect.objectContaining({ cache: "no-store" }));
+});
 
 it("默认煤按今日配方用量排序, 只可加启用有效煤, 能移除", async () => {
   await open();
@@ -124,24 +171,24 @@ it("少于两种有效出厂价不能发请求", async () => {
   // 填了 0 是填错, 先指出来; 清掉后才回到"至少填两种"
   expect(screen.getByText("先改正: 乙 出厂价")).toBeTruthy();
   fill("乙 出厂价", "");
-  expect(screen.getByText("至少填两种煤的出厂价")).toBeTruthy();
+  expect(screen.getByText("至少填两种煤的出厂价和运费")).toBeTruthy();
 });
 
 it("阈值只显示给未入选且 blend_value 为有限正数的煤", async () => {
   const today = result();
   today.coal_values!.push(value("不存在", Infinity));
   await open(today);
-  expect(screen.queryByText(/到厂价低于/)).toBeNull();
+  expect(screen.queryByText(/按今日出厂估价，低于/)).toBeNull();
   add("丙"); add("丁");
-  expect(screen.getAllByText(/到厂价低于/)).toHaveLength(1);
-  expect(screen.getByText("到厂价低于 1850 元才会配进去")).toBeTruthy();
+  expect(screen.getAllByText(/按今日出厂估价，低于/)).toHaveLength(1);
+  expect(screen.getByText("按今日出厂估价，低于 1850 元/吨才可能入选")).toBeTruthy();
 });
 
 it("报价偏离超过 30% 提示高低, 不拦精算", async () => {
   await open();
   fill("甲 出厂价", "2600");
   expect(screen.queryByText(/请核对/)).toBeNull();
-  fill("甲 出厂价", "2800"); fill("乙 出厂价", "1200");
+  freightBoth(); fill("甲 出厂价", "2800"); fill("乙 出厂价", "1200");
   expect(screen.getByText("比今日估价高 40%, 请核对")).toBeTruthy();
   expect(screen.getByText("比今日估价低 40%, 请核对")).toBeTruthy();
   expect((screen.getByRole("button", { name: "精算" }) as HTMLButtonElement).disabled).toBe(false);
@@ -363,9 +410,9 @@ it("操作条显示已填几种煤, 算完滚到精算结果", async () => {
   const scroll = vi.fn();
   Element.prototype.scrollIntoView = scroll;
   await open();
-  expect(screen.getByText("至少填两种煤的出厂价")).toBeTruthy();
+  expect(screen.getByText("至少填两种煤的出厂价和运费")).toBeTruthy();
   priceBoth();
-  expect(screen.getByText("已填 2 种煤的出厂价")).toBeTruthy();
+  expect(screen.getByText("已填 2 种煤的出厂价和运费")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "精算" }));
   const section = await screen.findByRole("region", { name: "精算结果" });
   await waitFor(() => expect(scroll).toHaveBeenCalled());
@@ -374,7 +421,7 @@ it("操作条显示已填几种煤, 算完滚到精算结果", async () => {
 
 it("全角数字、价格千分位、指标里的逗号小数点都认", async () => {
   await open();
-  fill("甲 出厂价", "２,１５０"); fill("乙 出厂价", "1980");
+  freightBoth(); fill("甲 出厂价", "２,１５０"); fill("乙 出厂价", "1980");
   fireEvent.click(screen.getByRole("button", { name: "改这批指标 甲" }));
   fill("甲 S", "1,1");
   fireEvent.click(screen.getByRole("button", { name: "精算" }));
@@ -398,15 +445,20 @@ it("只填运费没填出厂价时提示这种煤不参与", async () => {
   expect(screen.getByText("没填出厂价, 这种煤不参与")).toBeTruthy();
 });
 
-it("结果注明几种煤未填运费按 0 计", async () => {
-  await open(); priceBoth(); fill("甲 运费", "80");
+it("运费待询的煤不进精算，存档保留出厂价与空运费", async () => {
+  await open(); priceBoth(); fill("乙 运费", "");
+  expect(screen.getByText("运费待询")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "精算" }) as HTMLButtonElement).disabled).toBe(true);
+  add("丙"); fill("丙 出厂价", "2200"); fill("丙 运费", "51");
   fireEvent.click(screen.getByRole("button", { name: "精算" }));
   const section = await screen.findByRole("region", { name: "精算结果" });
-  expect(within(section).getByText("1 种煤未填运费, 按 0 计")).toBeTruthy();
+  expect(within(section).getByText("乙：运费待询，未参与精算")).toBeTruthy();
+  expect(JSON.parse(mocks.solve.mock.calls[0][0]).coals.map((c: { name: string; frt: number }) => [c.name, c.frt])).toEqual([["甲", 0], ["丙", 51]]);
+  expect(mocks.archive.mock.calls[0][1]).toContainEqual(expect.objectContaining({ name: "乙", fob: 1980, frt: null }));
 });
 
 it("结果页对明显低于今日估价的报价给警告, 不拦精算", async () => {
-  await open(); fill("甲 出厂价", "2150"); fill("乙 出厂价", "1200");
+  await open(); freightBoth(); fill("甲 出厂价", "2150"); fill("乙 出厂价", "1200");
   fireEvent.click(screen.getByRole("button", { name: "精算" }));
   const section = await screen.findByRole("region", { name: "精算结果" });
   expect(within(section).getByText(/乙 报价比今日估价低 40%/)).toBeTruthy();
@@ -433,7 +485,7 @@ it("没点精算就切走页签, 回来接着填; 同一批 batchId", async () =
   await screen.findByLabelText("添加煤");
   expect(input("甲 出厂价").value).toBe("2150");
   expect(input("乙 运费").value).toBe("60");
-  fill("乙 出厂价", "1980");
+  fill("乙 出厂价", "1980"); fill("甲 运费", "0");
   fireEvent.click(screen.getByRole("button", { name: "精算" }));
   await waitFor(() => expect(mocks.archive).toHaveBeenCalledTimes(1));
   expect(mocks.archive.mock.calls[0][0]).toBe("00000000-0000-4000-8000-000000000001");

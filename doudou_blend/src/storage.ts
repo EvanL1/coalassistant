@@ -33,7 +33,7 @@ export interface CoalPref {
   /** 用户改过的化验项; null = 用 master 默认 */
   props_override?: Partial<Record<string, number | null>>;
   /** 用户选定的一批送检数据，整批替换或清空。 */
-  reflectance_assay?: Pick<AssaySummary, "analysis_id" | "rran" | "petro_sd" | "rmax">;
+  reflectance_assay?: Pick<AssaySummary, "analysis_id" | "rran" | "petro_sd" | "rmax"> & { coal_use?: string };
   /** 该煤采购合同的保证值: 指标 → 保证值. 缺项不算扣款. */
   purchase_guarantees?: Partial<Record<string, number>>;
   /** 该煤与全局扣款模板不同的条款; 缺失 = 完全套用模板. */

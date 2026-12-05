@@ -85,13 +85,13 @@ export interface QuotedCoal {
 }
 
 /**
- * 询价精算: 只含填了出厂价的煤, 按当场报价进 LP; extra_coals 为空、不估价并入.
+ * 询价精算: 只含出厂价与运费齐全的煤, 按当场报价进 LP; extra_coals 为空、不估价并入.
  * 价格因子照带, 核心据此给出每种煤的 报价 − 估价 (coal_values[].gap).
  */
 export function quoteRequest(base: BlendBase, quoted: QuotedCoal[]): BlendRequest {
   const coals = quoted.flatMap((item) => {
     const coal = toEstimateCoal(item.coal, item.purchaseTerms);
-    if (!coal || !Number.isFinite(item.fob) || item.fob <= 0) return [];
+    if (!coal || !Number.isFinite(item.fob) || item.fob <= 0 || !Number.isFinite(item.frt) || item.frt < 0) return [];
     return [{ ...coal, props: { ...coal.props, ...item.props }, fob: item.fob, frt: item.frt }];
   });
   return pricedRequest(base, coals);

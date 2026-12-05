@@ -228,8 +228,21 @@ pub(super) fn candidate_names(
 
 /// 按次点名后候选煤太少: 验算至少 1 种, 求最优与询价精算至少 2 种. 没点名不管 (照旧).
 pub(super) fn too_few_candidates(options: &TodayOptions, count: usize) -> Option<String> {
-    if options.quotes.is_some() {
-        return (count < 2).then(|| format!("询价精算至少要两种煤的报价, 这次只有 {count} 种"));
+    if let Some(quotes) = &options.quotes {
+        let missing: Vec<&str> = quotes
+            .iter()
+            .filter(|q| q.frt.is_none())
+            .map(|q| q.name.as_str())
+            .collect();
+        let complete = count.saturating_sub(missing.len());
+        return (complete < 2).then(|| {
+            let mut message =
+                format!("询价精算至少要两种煤的完整报价（出厂价和运费），本次有 {complete} 种");
+            if !missing.is_empty() {
+                message.push_str(&format!("。{}：运费待询", missing.join("、")));
+            }
+            message
+        });
     }
     options.only.as_ref()?;
     if options.fixed_ratios.is_some() {
@@ -264,7 +277,14 @@ pub(super) fn price_by_quotes(
     request["coals"] = Value::Array(coals);
     factor.insert("extra_coals".into(), json!([]));
     factor.insert("estimate_unpriced".into(), json!(false));
-    notes.extend(freight_note(&quoted));
+    let pending: Vec<&str> = quoted
+        .iter()
+        .filter(|q| q.frt.is_none())
+        .map(|q| q.name.as_str())
+        .collect();
+    if !pending.is_empty() {
+        notes.push(format!("{}：运费待询，未参与精算", pending.join("、")));
+    }
     Some(quoted)
 }
 
@@ -288,35 +308,20 @@ fn quoted_coals(pool: &[ResolvedCoal], quotes: &[Quote]) -> (Vec<Value>, Vec<Quo
             }
             entry["props"][indicator] = json!(value);
         }
-        let frt = quote.frt.unwrap_or(0.0);
         entry["fob"] = json!(quote.fob);
-        entry["frt"] = json!(frt);
-        coals.push(entry);
+        entry["frt"] = json!(quote.frt);
+        if quote.frt.is_some() {
+            coals.push(entry.clone());
+        }
         quoted.push(QuotedCoal {
             name: coal.name.clone(),
             fob: quote.fob,
-            frt,
-            frt_given: quote.frt.is_some(),
+            frt: quote.frt,
+            entry,
             changed,
         });
     }
     (coals, quoted)
-}
-
-/// 没给运费的煤按 0 计, 要说出来: 到厂价少算一截, 配方会偏向这几种煤.
-fn freight_note(quoted: &[QuotedCoal]) -> Option<String> {
-    let missing: Vec<&str> = quoted
-        .iter()
-        .filter(|quote| !quote.frt_given)
-        .map(|quote| quote.name.as_str())
-        .collect();
-    (!missing.is_empty()).then(|| {
-        format!(
-            "{} 种煤没给运费, 按 0 计: {}",
-            missing.len(),
-            missing.join("、")
-        )
-    })
 }
 
 #[cfg(test)]

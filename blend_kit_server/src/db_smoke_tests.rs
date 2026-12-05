@@ -677,3 +677,42 @@ async fn assay_batch_summary_keeps_missing_values_and_requires_a_session() {
     assert_eq!(result[0].get("rmax"), Some(&Value::Null));
     db.drop().await;
 }
+
+#[tokio::test]
+#[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]
+async fn raw_coal_assay_links_use_authoritative_report_classification() {
+    let db = TestDb::migrated("raw_assays").await;
+    sqlx::query("INSERT INTO coal_assay_samples(analysis_id, report_id, sample_date, sample_name, coal_use, classification_basis, rran)
+        VALUES ('raw','R','2024-01-01','甲','原料煤','样名',1.1),
+               ('blend','R','2024-01-01','乙','已配煤','样名',1.5),
+               ('maybe','R','2024-01-01','丙','用途待确认','样名',1.3)").execute(&db.pool).await.unwrap();
+    let app = app_on(&db.pool);
+    let user = By::Session(USER);
+    let mut stored = json!({"coal_prefs":{"甲":{"reflectance_assay":{"analysis_id":"raw","rran":9}}},
+        "quantity":1000,"user_coals":[]});
+    let (status, echoed) = call(&app, "PUT", "/api/storage", user, Some(stored.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let actual = &echoed["coal_prefs"]["甲"]["reflectance_assay"];
+    assert_eq!(actual["rran"], 1.1);
+    assert_eq!(actual["coal_use"], "原料煤");
+    for id in ["blend", "maybe", "missing"] {
+        stored["coal_prefs"]["甲"]["reflectance_assay"] =
+            json!({"analysis_id":id,"coal_use":"原料煤","rran":1.5});
+        let (status, _) = call(&app, "PUT", "/api/storage", user, Some(stored.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, still_valid) = call(&app, "GET", "/api/storage", user, None).await;
+    assert_eq!(
+        still_valid["coal_prefs"]["甲"]["reflectance_assay"],
+        *actual
+    );
+    sqlx::query("UPDATE coal_assay_samples SET coal_use='已配煤' WHERE analysis_id='raw'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (_, reclassified) = call(&app, "GET", "/api/storage", user, None).await;
+    assert!(reclassified["coal_prefs"]["甲"]
+        .get("reflectance_assay")
+        .is_none());
+    db.drop().await;
+}

@@ -5,7 +5,7 @@ import { ApiError, apiJson, apiJsonOrNull, genericFailure } from "./http";
 export interface QuoteItemInput {
   name: string;
   fob: number;
-  frt: number;
+  frt: number | null;
   coal_type?: string;
   form?: string;
   region?: string;
@@ -42,7 +42,7 @@ export async function archiveQuotes(batchId: string, items: QuoteItemInput[]): P
 export async function fetchLatestQuotes(): Promise<Map<string, LatestQuote>> {
   const result = await apiJsonOrNull<LatestQuotesResponse>("/api/quotes/latest", { cache: "no-store" });
   if (result?.ok !== true || !Array.isArray(result.quotes) || !result.quotes.every((quote) => quote
-    && typeof quote.name === "string" && Number.isFinite(quote.fob) && Number.isFinite(quote.frt)
+    && typeof quote.name === "string" && Number.isFinite(quote.fob) && (quote.frt === null || Number.isFinite(quote.frt))
     && typeof quote.quoted_on === "string" && /^\d{4}-\d{2}-\d{2}$/.test(quote.quoted_on))) return new Map();
   return new Map(result.quotes.map((quote) => [quote.name, quote]));
 }

@@ -365,7 +365,7 @@ describe("TodayScreen 求解快照", () => {
     await waitFor(() => expect(mocks.writeText).toHaveBeenCalledTimes(1));
 
     const text = mocks.writeText.mock.calls[0][0] as string;
-    expect(text).toContain("实际成本 1020.00 元/吨");
+    expect(text).toContain("调整后估算成本 1020.00 元/吨");
     expect(text).toContain(`¥${(1_020 * 3_700).toLocaleString("zh-CN")}`);
     expect(text).not.toContain(`¥${(1_000 * 3_700).toLocaleString("zh-CN")}`);
   });
@@ -393,7 +393,7 @@ describe("TodayScreen 求解快照", () => {
     await waitFor(() => expect(mocks.writeText).toHaveBeenCalledTimes(1));
 
     const text = mocks.writeText.mock.calls[0][0] as string;
-    expect(text).toContain("实际成本 1000.00 元/吨 (到厂价 1000.00)");
+    expect(text).toContain("调整后估算成本 1000.00 元/吨 (出厂估价 1000.00，不含运费)");
   });
 
   it("状态卡的总额徽章也用净总成本, 不是报价合计", async () => {

@@ -144,7 +144,7 @@ function DetailRow({
       <td style={cellStyle}>{quote.coal_type?.trim() || "未标煤种"}</td>
       <td style={cellStyle}>{quote.benchmark ?? "—"}</td>
       <td style={cellStyle}>{Math.round(quote.fob)}</td>
-      <td style={cellStyle}>{Math.round(quote.frt)}</td>
+      <td style={cellStyle}>{quote.frt == null ? "运费待询" : Math.round(quote.frt)}</td>
       <td style={cellStyle}>{quote.estimate == null ? "—" : Math.round(quote.estimate)}</td>
       <td style={cellStyle}>{signed(quote.gap)}</td>
       <td style={cellStyle}>{quote.ratio == null ? "—" : quote.ratio.toFixed(2)}</td>

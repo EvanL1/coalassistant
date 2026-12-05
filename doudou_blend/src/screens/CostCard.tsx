@@ -51,10 +51,12 @@ function indicatorLabel(indicator: string): string {
  */
 export function CostCard({
   cost,
+  estimated = false,
   orphanedGuarantees = [],
   benchmarksStale = false,
 }: {
   cost: CostBreakdown;
+  estimated?: boolean;
   orphanedGuarantees?: OrphanedGuaranteeWarning[];
   /** 基准报价没取到、退回了内置基准: 估价可能落后于行情. */
   benchmarksStale?: boolean;
@@ -65,6 +67,8 @@ export function CostCard({
   const hasAdjust = hasPurchaseAdjust(cost);
   const hasPenalty = hasSellPenalty(cost);
   const detailed = hasCostAdjustments(cost);
+  const pricedLabel = detailed ? "最低实际成本" : "最低到厂价";
+  const estimateLabel = detailed ? "调整后估算成本（不含运费）" : "最低出厂估价（不含运费）";
   const netPerTon = cost.net_per_ton ?? cost.cif_per_ton;
   const { int: costInt, dec: costDec } = formatPrice(netPerTon);
 
@@ -93,7 +97,7 @@ export function CostCard({
           基准报价没取到, 这次按内置基准估价, 煤价可能不是最新的
         </div>
       )}
-      <div className="cost-label">{detailed ? "最低实际成本" : "最低到厂价"}</div>
+      <div className="cost-label">{estimated ? estimateLabel : pricedLabel}</div>
       <div className="cost-amount" data-testid="cost-headline">
         <span className="cost-int">{costInt}</span>
         <span className="cost-dec">.{costDec}</span>
@@ -103,7 +107,7 @@ export function CostCard({
           再列一行纯属重复大字号, 索性不渲染 —— 界面跟没有这个功能时完全一样. */}
       {detailed && (
         <div className="cost-row">
-          <span>到厂价</span>
+          <span>{estimated ? "出厂估价" : "到厂价"}</span>
           <span data-testid="cost-cif">{YUAN(cost.cif_per_ton)}</span>
         </div>
       )}

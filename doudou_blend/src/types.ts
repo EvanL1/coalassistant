@@ -695,7 +695,7 @@ export interface ArchivedQuote {
 export interface LatestQuote {
   name: string;
   fob: number;
-  frt: number;
+  frt: number | null;
   quoted_on: string;
 }
 
@@ -713,7 +713,7 @@ export interface QuoteRecord {
   city?: string | null;
   county?: string | null;
   fob: number;
-  frt: number;
+  frt: number | null;
   props: Partial<Record<IndicatorKey | "rran" | "petro_sd" | "rmax", number | null>>;
   changed: IndicatorKey[];
   estimate: number | null;

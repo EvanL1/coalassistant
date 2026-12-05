@@ -10,6 +10,7 @@ const PLACE_PREREQUISITES: &str = concat!(
     include_str!("../migrations/0007_price_benchmarks.sql"),
     include_str!("../migrations/0008_price_benchmark_form_region.sql"),
 );
+const FREIGHT: &str = include_str!("../migrations/0020_quote_freight_optional.sql");
 const PLACE: &str = include_str!("../migrations/0015_place_fields.sql");
 
 struct Isolated {
@@ -82,6 +83,7 @@ async fn test_place_migration_backfills_and_new_quotes_round_trip() {
     // 跑两遍: 重复执行无害.
     for _ in 0..2 {
         sqlx::raw_sql(PLACE).execute(pool).await.unwrap();
+        sqlx::raw_sql(FREIGHT).execute(pool).await.unwrap();
     }
 
     let day: NaiveDate = "2026-11-12".parse().unwrap();
@@ -111,6 +113,9 @@ async fn test_place_migration_backfills_and_new_quotes_round_trip() {
     let benchmarks = benchmarks::stored_for_test(pool).await;
     drop_schema(isolated).await;
 
+    let freight = |name: &str| records.iter().find(|r| r.name == name).unwrap().frt;
+    assert_eq!(freight("只写省"), Some(0.0));
+    assert_eq!(freight("新煤"), None);
     let place = |name: &str| {
         let record = records.iter().find(|record| record.name == name).unwrap();
         (
@@ -154,7 +159,7 @@ async fn test_replace_quote_batch_serializes_concurrent_writers() {
         admin,
         pool,
         schema,
-    } = isolated(&[QUOTES, PLACE_PREREQUISITES, PLACE]).await;
+    } = isolated(&[QUOTES, PLACE_PREREQUISITES, PLACE, FREIGHT]).await;
 
     let day: NaiveDate = "2026-10-31".parse().unwrap();
     let batch: QuoteBatch = serde_json::from_value(json!({
@@ -298,14 +303,14 @@ async fn stored_quotes(pool: &PgPool) -> Vec<QuoteRecord> {
 #[tokio::test]
 #[ignore = "需要独立 PostgreSQL, 设置 DATABASE_URL 后用 --ignored 执行"]
 async fn test_mcp_quote_archive_is_stored_and_same_coals_same_day_replace() {
-    let isolated = isolated(&[QUOTES, PLACE_PREREQUISITES, PLACE]).await;
+    let isolated = isolated(&[QUOTES, PLACE_PREREQUISITES, PLACE, FREIGHT]).await;
     let pool = &isolated.pool;
     let mut context = mcp_context();
 
     let first = archive_mcp_call(
         pool,
         &context,
-        json!({"甲煤": {"fob": 2200, "frt": 60, "props": {"S": 0.6, "A": 9.5}}, "乙煤": {"fob": 1700}}),
+        json!({"甲煤": {"fob": 2200, "frt": 60, "props": {"S": 0.6, "A": 9.5}}, "乙煤": {"fob": 1700, "frt": 0}}),
     )
     .await;
     let stored = stored_quotes(pool).await;
@@ -313,7 +318,7 @@ async fn test_mcp_quote_archive_is_stored_and_same_coals_same_day_replace() {
     let second = archive_mcp_call(
         pool,
         &context,
-        json!({" 乙煤": {"fob": 1650, "frt": 30}, "甲煤": {"fob": 2300}}),
+        json!({" 乙煤": {"fob": 1650, "frt": 30}, "甲煤": {"fob": 2300, "frt": 0}}),
     )
     .await;
     let replaced = stored_quotes(pool).await;
@@ -321,14 +326,14 @@ async fn test_mcp_quote_archive_is_stored_and_same_coals_same_day_replace() {
     let other = archive_mcp_call(
         pool,
         &context,
-        json!({"甲煤": {"fob": 2200}, "丙煤": {"fob": 2000}}),
+        json!({"甲煤": {"fob": 2200, "frt": 0}, "丙煤": {"fob": 2000, "frt": 0}}),
     )
     .await;
     context.today = "2026-11-15".parse().unwrap();
     let next_day = archive_mcp_call(
         pool,
         &context,
-        json!({"甲煤": {"fob": 2250}, "乙煤": {"fob": 1680}}),
+        json!({"甲煤": {"fob": 2250, "frt": 0}, "乙煤": {"fob": 1680, "frt": 0}}),
     )
     .await;
     let all = stored_quotes(pool).await;
@@ -337,8 +342,11 @@ async fn test_mcp_quote_archive_is_stored_and_same_coals_same_day_replace() {
     assert_eq!(stored.len(), 2);
     let named = |name: &str| stored.iter().find(|record| record.name == name).unwrap();
     let (a, b) = (named("甲煤"), named("乙煤"));
-    assert_eq!((a.name.as_str(), a.fob, a.frt), ("甲煤", 2200.0, 60.0));
-    assert_eq!((b.name.as_str(), b.fob, b.frt), ("乙煤", 1700.0, 0.0));
+    assert_eq!(
+        (a.name.as_str(), a.fob, a.frt),
+        ("甲煤", 2200.0, Some(60.0))
+    );
+    assert_eq!((b.name.as_str(), b.fob, b.frt), ("乙煤", 1700.0, Some(0.0)));
     for record in &stored {
         assert_eq!(record.username, "tester");
         assert_eq!(record.batch_id, first);
@@ -359,11 +367,14 @@ async fn test_mcp_quote_archive_is_stored_and_same_coals_same_day_replace() {
     assert!(b.changed.is_empty());
 
     assert_eq!(second, first);
-    let prices: Vec<(&str, f64, f64)> = replaced
+    let prices: Vec<(&str, f64, Option<f64>)> = replaced
         .iter()
         .map(|record| (record.name.as_str(), record.fob, record.frt))
         .collect();
-    assert_eq!(prices, [("乙煤", 1650.0, 30.0), ("甲煤", 2300.0, 0.0)]);
+    assert_eq!(
+        prices,
+        [("乙煤", 1650.0, Some(30.0)), ("甲煤", 2300.0, Some(0.0))]
+    );
     assert!(replaced.iter().all(|record| record.changed.is_empty()));
 
     assert_ne!(other, first);

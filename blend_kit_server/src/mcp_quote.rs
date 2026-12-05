@@ -16,16 +16,16 @@ const RECIPE_GRAIN: f64 = 1e-4;
 /// `tools/list` 里 `quote_blend` 的说明与参数; `quantity` / `specs` 是与其他工具共用的参数说明.
 pub(super) fn tool(quantity: &Value, specs: &Value) -> (&'static str, Value) {
     (
-        "询价精算: 客户问到几种煤的实际出厂价与运费后, 只用这几种煤、按到厂价 (出厂价 + 运费) 求最低成本配方。返回配方、成本、8 项指标体检, 以及每种煤的报价比估算价高或低多少。至少两种煤; 煤池里没启用或隐藏的煤报了价也参与, 已停用、重名、数据非法的不行。这批报价会按批存档, 供后台校准估价; 存没存成看结果最后一行, 没存成不影响结果。不改煤池与合同。",
+        "询价精算: 客户问到几种煤的实际出厂价与运费后, 只用这几种煤、按到厂价 (出厂价 + 运费) 求最低成本配方。返回配方、成本、8 项指标体检, 以及每种煤的报价比估算价高或低多少。至少两种煤的出厂价和运费齐全; 煤池里没启用或隐藏的煤报了价也参与, 已停用、重名、数据非法的不行。这批报价会按批存档, 供后台校准估价; 存没存成看结果最后一行, 没存成不影响结果。不改煤池与合同。",
         json!({ "type": "object", "required": ["quotes"], "properties": {
             "quotes": { "type": "object",
                         "additionalProperties": { "type": "object", "required": ["fob"], "properties": {
                             "fob": { "type": "number", "description": "出厂价 (含税), 元/吨" },
-                            "frt": { "type": "number", "description": "运费, 元/吨; 没问到可省, 按 0 计并在结果里提示" },
+                            "frt": { "type": "number", "description": "运费, 元/吨; 没问到可省，标为运费待询，不参与本次精算；零运费请填 0" },
                             "props": { "type": "object", "additionalProperties": { "type": "number" },
                                        "description": "这批煤当场给的化验值, 键为 S / A / V / G / Y / CSR / M; 只用于本次计算与存档, 不改煤池" }
                         } },
-                        "description": "完整煤名 → 这种煤的报价, 如 {\"明鑫\": {\"fob\": 1850, \"frt\": 60}, \"豹子沟\": {\"fob\": 1720}}; 煤名对不上就不求解, 并列出名字相近的煤" },
+                        "description": "完整煤名 → 这种煤的报价, 如 {\"明鑫\": {\"fob\": 1850, \"frt\": 60}, \"豹子沟\": {\"fob\": 1720, \"frt\": 50}}; 煤名对不上就不求解, 并列出名字相近的煤" },
             "total_quantity": quantity,
             "specs": specs
         } }),
@@ -109,7 +109,7 @@ fn parse_quote(name: &str, value: &Value) -> Result<Quote, String> {
         Some(value) => Some(
             value
                 .as_f64()
-                .ok_or_else(|| format!("「{name}」的运费 frt 须为数字; 没问到就不写, 按 0 计"))?,
+                .ok_or_else(|| format!("「{name}」的运费 frt 须为数字; 留空表示运费待询"))?,
         ),
     };
     let props = match object.get("props") {
@@ -141,7 +141,7 @@ fn draft_batch(quotes: &[Quote]) -> QuoteBatch {
             QuoteItem::new(
                 quote.name.clone(),
                 quote.fob,
-                quote.frt.unwrap_or(0.0),
+                quote.frt,
                 &Value::Null,
                 quote.props.clone(),
                 Vec::new(),
@@ -157,12 +157,11 @@ fn draft_batch(quotes: &[Quote]) -> QuoteBatch {
 /// 要存档的一批: 煤名用煤池里的写法, 指标是这次实际用的 (煤池值 ∪ 当场给的), 标签照煤池.
 /// 批号由日期与这组煤定: 同一天同一组煤再算一次覆盖上一次, 换了煤或隔了天另起一批.
 fn archive_batch(built: &TodayRequest, context: &Context) -> QuoteBatch {
-    let coals = built.request["coals"].as_array();
     let items: Vec<QuoteItem> = built
         .quoted
         .iter()
-        .zip(coals.into_iter().flatten())
-        .map(|(quote, coal)| {
+        .map(|quote| {
+            let coal = &quote.entry;
             let props = coal["props"].as_object().cloned().unwrap_or_default();
             QuoteItem::new(
                 quote.name.clone(),
@@ -212,22 +211,21 @@ pub(super) fn cost_note(built: &TodayRequest) -> &'static str {
 /// 一种报了价的煤的价格说明: 报价、运费、到厂价, 报价比估算价高或低多少, 当场给的化验值;
 /// 不是报了价的煤为 None.
 pub(super) fn price_text(built: &TodayRequest, result: &BlendResult, name: &str) -> Option<String> {
-    let at = built.quoted.iter().position(|quote| quote.name == name)?;
-    let quote = &built.quoted[at];
+    let quote = built.quoted.iter().find(|quote| quote.name == name)?;
     let mut text = format!("出厂报价 {} 元/吨", trim_num(quote.fob, 2));
-    if quote.frt_given {
+    if let Some(frt) = quote.frt {
         text.push_str(&format!(
             " + 运费 {} = 到厂价 {}",
-            trim_num(quote.frt, 2),
-            trim_num(quote.fob + quote.frt, 2)
+            trim_num(frt, 2),
+            trim_num(quote.fob + frt, 2)
         ));
     } else {
-        text.push_str(", 运费没给按 0 计");
+        text.push_str(", 运费待询");
     }
     if let Some(gap) = gap_text(result, name) {
         text.push_str(&format!(", {gap}"));
     }
-    if let Some(changed) = changed_text(quote, &built.request["coals"][at]) {
+    if let Some(changed) = changed_text(quote, &quote.entry) {
         text.push_str(&format!(", {changed}"));
     }
     Some(text)
@@ -279,7 +277,7 @@ pub(super) fn unused_lines(built: &TodayRequest, result: &BlendResult) -> Vec<St
     let rest: Vec<String> = built
         .quoted
         .iter()
-        .filter(|quote| !used(&quote.name))
+        .filter(|quote| quote.frt.is_some() && !used(&quote.name))
         .filter_map(|quote| {
             let price = price_text(built, result, &quote.name)?;
             Some(format!("- {}: {price}", typed(&quote.name, &types)))

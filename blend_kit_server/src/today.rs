@@ -74,7 +74,7 @@ pub struct Quote {
     pub name: String,
     /// 出厂价 (含税), 元/吨.
     pub fob: f64,
-    /// 运费, 元/吨; 没给按 0.
+    /// 运费, 元/吨；缺失时不用于到厂精算。
     pub frt: Option<f64>,
     /// 当场改的化验值: 只进本次请求与存档, 不写煤池.
     pub props: Map<String, Value>,
@@ -86,8 +86,9 @@ pub struct QuotedCoal {
     /// 煤池里的写法.
     pub name: String,
     pub fob: f64,
-    pub frt: f64,
-    pub frt_given: bool,
+    pub frt: Option<f64>,
+    /// 已合并本次化验的煤记录，供询价存档。
+    pub entry: Value,
     /// 当场改过、且与煤池值不同的指标.
     pub changed: Vec<String>,
 }
@@ -277,9 +278,10 @@ fn resolve_coal<'a>(entry: &'a Value, name: &str, pref: Option<&Value>) -> Resol
     }
 
     if let Some(assay) = field("reflectance_assay").filter(|a| {
-        a["analysis_id"]
-            .as_str()
-            .is_some_and(|id| !id.trim().is_empty())
+        a["coal_use"] == "原料煤"
+            && a["analysis_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
     }) {
         for key in BATCH_KEYS {
             if let Some(value) = valid_number(&assay[key]) {

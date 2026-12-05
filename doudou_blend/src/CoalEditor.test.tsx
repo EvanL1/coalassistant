@@ -222,12 +222,12 @@ describe("煤卡停用煤", () => {
 
 describe("煤岩化验批次", () => {
   const old = { analysis_id: "TEST-WEB-A", rran: 1.0, petro_sd: 0.05, rmax: 1.1 };
-  const recent = { analysis_id: "TEST-WEB-B", rran: null, petro_sd: 0.1, rmax: 1.4 };
+  const recent = { analysis_id: "TEST-WEB-B", coal_use: "原料煤", rran: null, petro_sd: 0.1, rmax: 1.4 };
 
   it("按不同分析编号切换同名煤样，整批替换并保留缺测", async () => {
     mocks.getCoalPref.mockReturnValue({ reflectance_assay: old });
     mocks.loadAssays.mockResolvedValue([old, recent].map((row) => ({
-      ...row, sample_name: "同名煤样", sample_date: "2000-01-01", coal_use: "主焦",
+      ...row, sample_name: "同名煤样", sample_date: "2000-01-01", coal_use: "原料煤",
     })));
     render(<CoalEditor coal={coal} onClose={() => {}} />);
     await screen.findByRole("option", { name: /同名煤样.*TEST-WEB-B/ });
@@ -243,4 +243,16 @@ describe("煤岩化验批次", () => {
     fireEvent.click(screen.getByText("保存"));
     expect(savedPref()).toHaveProperty("reflectance_assay", undefined);
   });
+});
+
+it("原煤的化验列表排除已配煤与待确认的历史批次", async () => {
+  const reports = ["已配煤", "用途待确认", "原料煤"].map(coal_use => ({
+    analysis_id: coal_use, coal_use, sample_date: "2000-01-01", sample_name: coal_use, rran: 1.5, petro_sd: .15, rmax: 1.6,
+  }));
+  mocks.getCoalPref.mockReturnValue({ reflectance_assay: reports[0] });
+  mocks.loadAssays.mockResolvedValue(reports);
+  render(<CoalEditor coal={coal} onClose={() => {}} />);
+  await screen.findByRole("option", { name: /原料煤/ });
+  expect(screen.queryByRole("option", { name: /已配煤|用途待确认/ })).toBeNull();
+  expect((screen.getByLabelText("本批煤岩化验") as HTMLSelectElement).value).toBe("");
 });

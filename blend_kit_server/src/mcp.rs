@@ -1891,7 +1891,7 @@ mod tests {
         let mut context = context();
         for (coal, id, mean) in [("低硫", "A", 1.0), ("高硫", "B", 1.2)] {
             context.storage.coal_prefs[coal]["reflectance_assay"] =
-                json!({"analysis_id":id,"rran":mean,"petro_sd":0.1,"rmax":1.8});
+                json!({"analysis_id":id,"coal_use":"原料煤","rran":mean,"petro_sd":0.1,"rmax":1.8});
         }
         let specs = json!({"petro":{"max":0.15}});
         let (today, error) = call_with(&context, "today_blend", json!({"specs":specs}));

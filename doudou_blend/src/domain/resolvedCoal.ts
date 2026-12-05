@@ -63,6 +63,17 @@ function isValidNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+/** 仅从给定的原料煤报告取煤岩测值；切换或清空批次时先移除旧值。 */
+export function applyBatchAssay(props: ResolvedCoal["props"], assay: CoalPref["reflectance_assay"]) {
+  const usable = assay?.coal_use === "原料煤" && typeof assay.analysis_id === "string" && !!assay.analysis_id.trim();
+  for (const key of BATCH_KEYS) {
+    const value = usable ? assay[key] : null;
+    if (isValidNumber(value)) props[key] = value;
+    else delete props[key];
+  }
+  return usable;
+}
+
 export function resolveCoal(
   base: MasterCoalEntry,
   pref: CoalPref | null,
@@ -143,13 +154,7 @@ export function resolveCoal(
     }
   }
 
-  const assay = safePref?.reflectance_assay;
-  if (typeof assay?.analysis_id === "string" && assay.analysis_id.trim()) {
-    for (const key of BATCH_KEYS) {
-      const value = assay[key];
-      if (isValidNumber(value)) props[key] = value;
-    }
-  }
+  const useAssay = applyBatchAssay(props, safePref?.reflectance_assay);
 
   const effectiveEnabled = requestedEnabled && !hidden;
   let readiness: CoalReadiness;
@@ -163,7 +168,7 @@ export function resolveCoal(
     readiness = "ready";
   }
 
-  const hasOverrides = Object.keys(overriddenProps).length > 0 || !!assay?.analysis_id;
+  const hasOverrides = Object.keys(overriddenProps).length > 0 || useAssay;
 
   return {
     origin,

@@ -892,7 +892,7 @@ async fn put_storage(
         Ok(pool) => pool,
         Err(response) => return *response,
     };
-    match database::save_storage(pool, &user.username, &storage, expected_version).await {
+    match database::save_storage(pool, &user.username, &mut storage, expected_version).await {
         Ok(Some(version)) => Json(database::VersionedStorage { storage, version }).into_response(),
         // 期间别人先写了: 什么也没写. 由前端重新拉取、比对后决定重推还是让用户二选一.
         Ok(None) => (
@@ -901,6 +901,7 @@ async fn put_storage(
             Json(json!({ "ok": false, "reason": STORAGE_CONFLICT_REASON })),
         )
             .into_response(),
+        Err(sqlx::Error::InvalidArgument(reason)) => bad_request(&reason),
         Err(error) => database_error(error),
     }
 }

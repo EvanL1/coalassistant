@@ -8,6 +8,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { getBackend } from "../backend";
+import { freshAssayCoals } from "../assays";
 import { loadMaster } from "../master_loader";
 import { getCoalPrefs, getQuantity, getShovelTons, getUserCoals, getUserContract } from "../storage";
 import { getPenaltyTemplate } from "../penaltyStorage";
@@ -68,7 +69,7 @@ function fobField(text: string): { value: number | null; error: string | null } 
     : { value: null, error: "出厂价须在 0–100000 元之间" };
 }
 
-/** 运费: 空按 0 计. */
+/** 运费留空表示待询，明确填 0 表示零运费。 */
 function frtField(text: string): { value: number | null; error: string | null } {
   const parsed = parseNumberInput(text, "price");
   if (!parsed.ok) return { value: null, error: parsed.error };
@@ -139,13 +140,13 @@ const toDraftRow = (row: QuoteRow): QuoteDraftRow => ({
 
 /** 精算结果附带的提醒, 在点「精算」那一刻按当时的输入算好. */
 interface QuoteNotes {
-  missingFreight: number;
+  pendingFreight: string[];
   lowQuotes: { name: string; percent: number }[];
 }
 
 function placeholder(quote: LatestQuote | undefined, field: "fob" | "frt"): string {
-  if (quote) return `上次 ${quote[field]} (${quote.quoted_on.slice(5)})`;
-  return field === "frt" ? "不填记 0" : "出厂价";
+  if (quote && quote[field] != null) return `上次 ${quote[field]} (${quote.quoted_on.slice(5)})`;
+  return field === "frt" ? "运费待询" : "出厂价";
 }
 
 export function QuoteScreen({
@@ -261,11 +262,15 @@ export function QuoteScreen({
     );
   }
 
-  const pricedRows = rows.filter((row) => fobField(row.fob).value != null);
+  const pricedRows = rows.flatMap(row => {
+    const fob = fobField(row.fob).value;
+    return fob == null ? [] : [{ row, fob, frt: frtField(row.frt).value }];
+  });
+  const complete = pricedRows.flatMap(({ row, fob, frt }) => frt == null ? [] : [{ row, fob, frt }]);
   // 能不能精算按完整校验算; 亮出来的错按"失焦/非中间态"过滤, 输到一半不闪红.
   const invalid = rows.flatMap(rowFieldErrors);
   const visibleInvalid = invalid.filter((entry) => showError(entry) != null);
-  const canSolve = data?.master.price_factor && pricedRows.length >= 2 && invalid.length === 0;
+  const canSolve = data?.master.price_factor && complete.length >= 2 && invalid.length === 0;
 
   async function runSolve() {
     if (!canSolve || !data?.master.price_factor) return;
@@ -274,49 +279,41 @@ export function QuoteScreen({
     const totalQuantity = getQuantity();
     const shovelTons = getShovelTons();
     const { specs, name: contractName } = currentContract(getUserContract(), data.master);
-    const terms = resolvePurchaseTerms(
-      pricedRows.map((row) => row.coal),
-      getCoalPrefs(),
-      getPenaltyTemplate(),
-    );
+    const prefs = getCoalPrefs();
+    const terms = resolvePurchaseTerms(complete.map(({ row }) => row.coal), prefs, getPenaltyTemplate());
     const termsByName = purchaseTermsByCoalName(terms);
-    const quoted: QuotedCoal[] = pricedRows.map((row) => ({
-      coal: row.coal,
-      fob: fobField(row.fob).value ?? 0,
-      frt: frtField(row.frt).value ?? 0,
-      props: propEdits(row),
-      purchaseTerms: termsByName.get(row.coal.name),
-    }));
-    const notes: QuoteNotes = {
-      missingFreight: pricedRows.filter((row) => frtField(row.frt).value == null).length,
-      lowQuotes: quoted.flatMap((item) => {
-        const today = todayResult.coal_values?.find((value) => value.name === item.coal.name);
-        const deviation = quoteDeviation(item.fob, today);
-        return deviation < -QUOTE_DEVIATION_WARN
-          ? [{ name: item.coal.name, percent: Math.round(-deviation * 100) }]
-          : [];
-      }),
-    };
-    const items: QuoteItemInput[] = quoted.map((item) => ({
-      ...toWireCoal(item.coal),
-      fob: item.fob,
-      frt: item.frt,
-      props: { ...item.coal.props, ...item.props },
-      changed: Object.keys(item.props) as IndicatorKey[],
-    }));
     setSolving(true);
     setSnapshot(null);
     setSolveError(null);
     setArchiveError(null);
-    // 同批存档按点击顺序发送, 防止慢的旧请求最后覆盖新报价; 不等待求解, 也不阻塞结果.
-    const archive = archiveQueue.current
-      .catch(() => undefined)
-      .then(() => archiveQuotes(batchId, items));
-    archiveQueue.current = archive;
-    void archive.catch((error: unknown) => {
-      tracker.current.accept(requestId, () => setArchiveError(errorMessage(error)));
-    });
     try {
+      const current = await freshAssayCoals(pricedRows.map(({ row }) => row.coal), prefs);
+      if (!tracker.current.isCurrent(requestId)) return;
+      const checked = pricedRows.map((item, i) => ({ ...item, coal: current[i], props: propEdits(item.row) }));
+      const quoted: QuotedCoal[] = checked.flatMap(({ coal, fob, frt, props }) => frt == null ? [] : [{
+        coal, fob, frt, props, purchaseTerms: termsByName.get(coal.name),
+      }]);
+      const notes: QuoteNotes = {
+        pendingFreight: pricedRows.filter(p => p.frt == null).map(p => p.row.coal.name),
+        lowQuotes: quoted.flatMap((item) => {
+          const today = todayResult.coal_values?.find((value) => value.name === item.coal.name);
+          const deviation = quoteDeviation(item.fob, today);
+          return deviation < -QUOTE_DEVIATION_WARN
+            ? [{ name: item.coal.name, percent: Math.round(-deviation * 100) }]
+            : [];
+        }),
+      };
+      const items: QuoteItemInput[] = checked.map(({ coal, fob, frt, props }) => ({
+        ...toWireCoal(coal), fob, frt, props: { ...coal.props, ...props }, changed: Object.keys(props) as IndicatorKey[],
+      }));
+      // 同批存档按点击顺序发送, 防止慢的旧请求最后覆盖新报价; 不等待求解, 也不阻塞结果.
+      const archive = archiveQueue.current
+        .catch(() => undefined)
+        .then(() => archiveQuotes(batchId, items));
+      archiveQueue.current = archive;
+      void archive.catch((error: unknown) => {
+        tracker.current.accept(requestId, () => setArchiveError(errorMessage(error)));
+      });
       const [{ priceFactor, benchmarksStale }, backend] = await Promise.all([
         loadPriceFactorWithStatus(data.master.price_factor),
         getBackend(),
@@ -360,7 +357,7 @@ export function QuoteScreen({
       <div className="page-header">
         <div>
           <h1 className="page-title">询价精算</h1>
-          <div className="page-subtitle">填上问到的出厂价, 只用这些煤算配方</div>
+          <div className="page-subtitle">填入出厂价和运费，按到厂价算配方</div>
         </div>
       </div>
       {loadError && <div role="alert">煤池加载失败: {loadError}</div>}
@@ -419,8 +416,8 @@ export function QuoteScreen({
       {snapshot && (
         <section className="quote-result-section" ref={resultRef} aria-label="精算结果">
           <h2 className="quote-section-title">精算结果</h2>
-          {snapshot.notes.missingFreight > 0 && (
-            <p className="result-notice">{snapshot.notes.missingFreight} 种煤未填运费, 按 0 计</p>
+          {snapshot.notes.pendingFreight.length > 0 && (
+            <p className="result-notice">{snapshot.notes.pendingFreight.join("、")}：运费待询，未参与精算</p>
           )}
           {snapshot.notes.lowQuotes.map((quote) => (
             <p key={quote.name} className="result-notice" role="alert">
@@ -474,9 +471,9 @@ export function QuoteScreen({
           <span className="quote-actionbar-text">
             {visibleInvalid.length > 0
               ? `先改正: ${visibleInvalid.map((entry) => entry.label).join("、")}`
-              : pricedRows.length < 2
-                ? "至少填两种煤的出厂价"
-                : `已填 ${pricedRows.length} 种煤的出厂价`}
+              : complete.length < 2
+                ? "至少填两种煤的出厂价和运费"
+                : `已填 ${complete.length} 种煤的出厂价和运费`}
           </span>
           <button
             className="btn btn-primary"
@@ -567,10 +564,11 @@ function QuoteRowCard({
       </div>
       {fobError && <p className="quote-warning">{fobError}</p>}
       {frtError && <p className="quote-warning">{frtError}</p>}
+      {fob.value != null && frt.value == null && !frt.error && <p className="quote-hint">运费待询</p>}
       {freightOnly && <p className="quote-hint">没填出厂价, 这种煤不参与</p>}
       {/* 已入选的煤, 对偶给出的就是它的现价, 显示出来没有信息量. */}
       {!inRecipe && finitePositive(today?.blend_value) && (
-        <p className="quote-hint">到厂价低于 {Math.round(today.blend_value)} 元才会配进去</p>
+        <p className="quote-hint">按今日出厂估价，低于 {Math.round(today.blend_value)} 元/吨才可能入选</p>
       )}
       {Math.abs(deviation) > QUOTE_DEVIATION_WARN && (
         <p className="quote-warning">

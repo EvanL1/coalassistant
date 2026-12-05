@@ -95,7 +95,7 @@ export async function fetchQuoteComparison(): Promise<Omit<QuoteComparisonRespon
       && [quote.id, quote.username, quote.batch_id, quote.quoted_on, quote.name, quote.created_at].every((value) => typeof value === "string")
       && [quote.coal_type, quote.form, quote.region, quote.benchmark].every((value) => value === null || typeof value === "string")
       && [quote.province, quote.city, quote.county].every((value) => value == null || typeof value === "string")
-      && Number.isFinite(quote.fob) && Number.isFinite(quote.frt)
+      && Number.isFinite(quote.fob) && (quote.frt === null || Number.isFinite(quote.frt))
       && [quote.estimate, quote.points, quote.gap, quote.ratio].every((value) => value === null || Number.isFinite(value))
       && quote.props && typeof quote.props === "object" && !Array.isArray(quote.props)
       && Object.values(quote.props).every((value) => value === null || Number.isFinite(value))

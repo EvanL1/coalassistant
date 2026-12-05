@@ -290,6 +290,59 @@ pub async fn load_storage(pool: &PgPool, username: &str) -> Result<UserStorage, 
     Ok(load_storage_versioned(pool, username).await?.0)
 }
 
+/// 历史偏好只保存过分析编号与测值。每次读取都按报告核实用途、整批刷新测值。
+/// 保存时锁住所引用的报告直到事务提交，防止核对后用途被并发更改。
+async fn resolve_assay_links<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    prefs: &mut Value,
+    writing: bool,
+) -> Result<(), sqlx::Error> {
+    let Some(coals) = prefs.as_object_mut() else {
+        return Ok(());
+    };
+    let links: Vec<_> = coals
+        .values_mut()
+        .filter_map(Value::as_object_mut)
+        .filter(|pref| pref.get("reflectance_assay").is_some_and(|a| !a.is_null()))
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = links
+        .iter()
+        .filter_map(|pref| pref["reflectance_assay"]["analysis_id"].as_str())
+        .collect();
+    let lookup =
+        "SELECT analysis_id, to_jsonb(a) FROM (SELECT analysis_id, coal_use, rran, petro_sd, rmax
+        FROM coal_assay_samples WHERE coal_use = '原料煤' AND analysis_id = ANY($1)";
+    let sql = if writing {
+        format!("{lookup} FOR SHARE) a")
+    } else {
+        format!("{lookup}) a")
+    };
+    let reports: std::collections::HashMap<String, Value> = sqlx::query_as(&sql)
+        .bind(&ids)
+        .fetch_all(executor)
+        .await?
+        .into_iter()
+        .collect();
+    for pref in links {
+        if let Some(report) = pref["reflectance_assay"]["analysis_id"]
+            .as_str()
+            .and_then(|id| reports.get(id))
+        {
+            pref.insert("reflectance_assay".into(), report.clone());
+        } else if writing {
+            return Err(sqlx::Error::InvalidArgument(
+                "原煤只能关联用途已确认为原料煤的化验批次，请重新选择".into(),
+            ));
+        } else {
+            pref.remove("reflectance_assay");
+        }
+    }
+    Ok(())
+}
+
 /// 读用户状态连同版本号; 这一行还不存在时版本号是 0 (见迁移 0017).
 pub async fn load_storage_versioned(
     pool: &PgPool,
@@ -306,7 +359,7 @@ pub async fn load_storage_versioned(
     .fetch_optional(pool)
     .await?;
 
-    Ok(match row {
+    let (mut storage, version) = match row {
         Some(row) => (
             UserStorage {
                 initialized: true,
@@ -319,7 +372,9 @@ pub async fn load_storage_versioned(
             row.try_get("version")?,
         ),
         None => (UserStorage::default(), 0),
-    })
+    };
+    resolve_assay_links(pool, &mut storage.coal_prefs, false).await?;
+    Ok((storage, version))
 }
 
 /// 写用户状态, 返回写入后的版本号.
@@ -330,7 +385,7 @@ pub async fn load_storage_versioned(
 pub async fn save_storage(
     pool: &PgPool,
     username: &str,
-    storage: &UserStorage,
+    storage: &mut UserStorage,
     expected_version: Option<i64>,
 ) -> Result<Option<i64>, sqlx::Error> {
     // 三种写法共用同一组参数 $1..$6 (与列顺序一致), 有条件的再加 $7.
@@ -378,6 +433,8 @@ pub async fn save_storage(
             "#
         }
     };
+    let mut tx = pool.begin().await?;
+    resolve_assay_links(&mut *tx, &mut storage.coal_prefs, true).await?;
     let mut query = sqlx::query_scalar::<_, i64>(sql)
         .bind(username)
         .bind(&storage.coal_prefs)
@@ -388,7 +445,9 @@ pub async fn save_storage(
     if let Some(version) = expected_version.filter(|version| *version != 0) {
         query = query.bind(version);
     }
-    query.fetch_optional(pool).await
+    let version = query.fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(version)
 }
 
 pub async fn create_history(

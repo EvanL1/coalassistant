@@ -40,9 +40,9 @@ pub(crate) struct QuoteItem {
     pub name: String,
     /// 出厂价 (含税), 元/吨.
     pub fob: f64,
-    /// 运费, 元/吨; 不填记 0.
+    /// 运费, 元/吨; 留空表示待询，明确给零才是零运费。
     #[serde(default)]
-    pub frt: f64,
+    pub frt: Option<f64>,
     #[serde(default)]
     pub coal_type: Option<String>,
     #[serde(default)]
@@ -69,7 +69,7 @@ impl QuoteItem {
     pub(crate) fn new(
         name: String,
         fob: f64,
-        frt: f64,
+        frt: Option<f64>,
         tags: &Value,
         props: Map<String, Value>,
         changed: Vec<String>,
@@ -129,7 +129,7 @@ pub(crate) fn validate(batch: &QuoteBatch) -> Result<(), String> {
         if !(item.fob.is_finite() && item.fob > 0.0 && item.fob < MAX_FOB) {
             return Err(format!("{name} 的出厂价须在 0–{MAX_FOB:.0} 元之间"));
         }
-        if !(item.frt.is_finite() && item.frt >= 0.0 && item.frt < MAX_FRT) {
+        if item.frt.is_some_and(|frt| !(0.0..MAX_FRT).contains(&frt)) {
             return Err(format!("{name} 的运费须在 0–{MAX_FRT:.0} 元之间"));
         }
         if let Some(bad) = item
@@ -272,7 +272,7 @@ pub struct ArchivedQuote {
 pub struct LatestQuote {
     pub name: String,
     pub fob: f64,
-    pub frt: f64,
+    pub frt: Option<f64>,
     pub quoted_on: NaiveDate,
 }
 
@@ -454,7 +454,7 @@ pub struct QuoteRecord {
     pub city: Option<String>,
     pub county: Option<String>,
     pub fob: f64,
-    pub frt: f64,
+    pub frt: Option<f64>,
     #[sqlx(json)]
     pub props: Map<String, Value>,
     #[sqlx(json)]
@@ -623,7 +623,7 @@ mod tests {
         QuoteItem {
             name: name.into(),
             fob,
-            frt: 0.0,
+            frt: Some(0.0),
             coal_type: Some("主焦煤".into()),
             form: None,
             region: None,
@@ -677,7 +677,7 @@ mod tests {
         let mut bad_id = batch(vec![item("临北", 2150.0)]);
         bad_id.batch_id = "../x".into();
         let mut bad_frt = item("临北", 2150.0);
-        bad_frt.frt = -1.0;
+        bad_frt.frt = Some(-1.0);
         let mut bad_changed = item("临北", 2150.0);
         bad_changed.changed = vec!["X".into()];
         for (case, expect) in [
@@ -752,7 +752,7 @@ mod tests {
         let built = QuoteItem::new(
             "甲".into(),
             2000.0,
-            60.0,
+            Some(60.0),
             &Value::Object(tags.clone()),
             Map::new(),
             Vec::new(),
@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(coal["frt"], 0.0);
 
         // 没有标签的 (只借校验的草稿): 一个也不带.
-        let bare = QuoteItem::new("乙".into(), 1.0, 0.0, &Value::Null, Map::new(), Vec::new());
+        let bare = QuoteItem::new("乙".into(), 1.0, None, &Value::Null, Map::new(), Vec::new());
         assert!(bare.tags().all(|(_, tag)| tag.is_none()));
         assert!(COAL_TAG_KEYS
             .iter()
@@ -790,7 +790,7 @@ mod tests {
             "items": [{ "name": "临北", "fob": 2150, "props": {}, "estimate": 1, "gap": 2 }]
         }))
         .unwrap();
-        assert_eq!(parsed.items[0].frt, 0.0);
+        assert_eq!(parsed.items[0].frt, None);
     }
 
     fn fixture_master() -> Value {
@@ -821,7 +821,7 @@ mod tests {
     fn test_estimate_ignores_freight() {
         let master = fixture_master();
         let mut with_frt = item("临北", 2150.0);
-        with_frt.frt = 300.0;
+        with_frt.frt = Some(300.0);
         let a = estimate_items(&[item("临北", 2150.0)], &master, &[]).unwrap();
         let b = estimate_items(&[with_frt], &master, &[]).unwrap();
         assert_eq!(a, b);
@@ -905,7 +905,7 @@ mod tests {
             city: None,
             county: None,
             fob,
-            frt: 0.0,
+            frt: Some(0.0),
             props: Map::new(),
             changed: vec![],
             estimate,

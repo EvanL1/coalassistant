@@ -23,9 +23,9 @@
       ],
       "user_coals": [],
       "prefs": {
-        "甲":{"reflectance_assay":{"analysis_id":"a","rran":1.03,"petro_sd":0.07,"rmax":1.12}},
-        "乙":{"reflectance_assay":{"analysis_id":"b","rran":null,"petro_sd":0.0,"rmax":1.35},"props_override":{"rran":1}},
-        "丙":{"props_override":{"petro_sd":0.01}},
+        "甲":{"reflectance_assay":{"analysis_id":"a","coal_use":"原料煤","rran":1.03,"petro_sd":0.07,"rmax":1.12}},
+        "乙":{"reflectance_assay":{"analysis_id":"b","coal_use":"原料煤","rran":null,"petro_sd":0.0,"rmax":1.35},"props_override":{"rran":1}},
+        "丙":{"reflectance_assay":{"analysis_id":"blend","coal_use":"已配煤","rran":1,"petro_sd":0.05},"props_override":{"petro_sd":0.01}},
         "丁":{"reflectance_assay":{"analysis_id":"","rran":1.01,"petro_sd":0.05}}
       },
       "expected":[["甲","ready"],["乙","ready"],["丙","ready"],["丁","ready"]],

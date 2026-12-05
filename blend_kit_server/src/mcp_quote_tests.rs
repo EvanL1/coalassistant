@@ -69,7 +69,7 @@ fn test_quote_request_puts_quoted_coals_into_the_lp() {
     let args = json!({
         "quotes": {
             "低硫": {"fob": 2200, "frt": 60, "props": {"S": 0.7, "A": 9.5}},
-            "中硫": {"fob": 2100}
+            "中硫": {"fob": 2100, "frt": 0}
         },
         "total_quantity": 500
     });
@@ -152,8 +152,8 @@ fn test_cost_note_only_for_quote_blend() {
     let quoted = |name: &str| QuotedCoal {
         name: name.into(),
         fob: 1.0,
-        frt: 0.0,
-        frt_given: false,
+        frt: None,
+        entry: Value::Null,
         changed: Vec::new(),
     };
     let built = TodayRequest {
@@ -215,18 +215,29 @@ fn test_quote_without_benchmarks_does_not_compare() {
 }
 
 #[test]
-fn test_missing_freight_counts_as_zero_and_is_flagged() {
-    let (text, is_error) =
-        call(json!({"quotes": {"低硫": {"fob": 2200, "frt": 60}, "高硫": {"fob": 1700}}}));
-    assert!(!is_error, "{text}");
+fn test_pending_freight_is_archived_but_never_enters_cost() {
+    let args = json!({"quotes": {"低硫": {"fob": 2200, "frt": 60}, "高硫": {"fob": 1700}}});
+    let (text, is_error) = call(args.clone());
+    assert!(is_error && text.contains("高硫：运费待询"), "{text}");
+    assert!(archive(&message(args), &context()).is_none());
+    let mut args = two_quotes();
+    args["quotes"]["中硫"] = json!({"fob": 1, "frt": null});
+    let (text, is_error) = call(args.clone());
     assert!(
-        text.contains("出厂报价 1700 元/吨, 运费没给按 0 计"),
+        !is_error && text.contains("中硫：运费待询，未参与精算"),
         "{text}"
     );
-    assert!(
-        text.contains("\n提示:\n- 1 种煤没给运费, 按 0 计: 高硫\n"),
-        "{text}"
-    );
+    let built = build(args.as_object().unwrap(), &context()).unwrap();
+    assert!(built.request["coals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["name"] != "中硫"));
+    let archived = archive(&message(args), &context()).unwrap();
+    assert!(archived
+        .items
+        .iter()
+        .any(|q| q.name == "中硫" && q.fob == 1.0 && q.frt.is_none()));
     // 运费写 0 是给了运费, 不提示.
     let (text, _) =
         call(json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "高硫": {"fob": 1700, "frt": 0}}}));
@@ -293,7 +304,10 @@ fn test_infeasible_quote_lists_the_quotes_and_still_archives() {
 fn test_quote_needs_at_least_two_coals() {
     let (text, is_error) = call(json!({"quotes": {"低硫": {"fob": 2200}}}));
     assert!(is_error, "{text}");
-    assert_eq!(text, "询价精算至少要两种煤的报价, 这次只有 1 种");
+    assert!(
+        text.contains("本次有 0 种") && text.contains("低硫：运费待询"),
+        "{text}"
+    );
 
     for arguments in [json!({}), json!({"quotes": {}}), json!({"quotes": [1, 2]})] {
         let (text, is_error) = call(arguments.clone());
@@ -371,7 +385,8 @@ fn test_bad_quotes_are_rejected_without_solving_or_archiving() {
 #[test]
 fn test_quoted_names_follow_the_only_rules() {
     // 没启用的煤报了价就参与.
-    let (text, is_error) = call(json!({"quotes": {"低硫": {"fob": 2200}, "中硫": {"fob": 2100}}}));
+    let (text, is_error) =
+        call(json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "中硫": {"fob": 2100, "frt": 0}}}));
     assert!(!is_error && text.contains("- 中硫 (焦煤)"), "{text}");
     // 已停用的不行; 对不上的列出相近的煤名.
     let (text, is_error) = call(json!({
@@ -406,7 +421,7 @@ fn test_archive_batch_id_is_stable_per_day_and_coal_set() {
     let again = batch_of(
         &context,
         json!({
-            "quotes": {" 高硫": {"fob": 1650}, "低硫 ": {"fob": 2300, "props": {"S": 0.8}}},
+            "quotes": {" 高硫": {"fob": 1650, "frt": 0}, "低硫 ": {"fob": 2300, "frt": 0, "props": {"S": 0.8}}},
             "specs": {"S": {"max": 1.8}}, "total_quantity": 300
         }),
     );
@@ -414,7 +429,7 @@ fn test_archive_batch_id_is_stable_per_day_and_coal_set() {
     // 换了一组煤、或隔了一天, 另起一批.
     let other = batch_of(
         &context,
-        json!({"quotes": {"低硫": {"fob": 2200}, "高硫": {"fob": 1700}, "中硫": {"fob": 2100}}}),
+        json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "高硫": {"fob": 1700, "frt": 0}, "中硫": {"fob": 2100, "frt": 0}}}),
     );
     assert_ne!(other.batch_id, first.batch_id);
     let mut tomorrow = context;
@@ -433,11 +448,11 @@ fn test_archive_items_carry_pool_names_tags_and_real_changes() {
     let arguments = json!({"quotes": {
         // S 与煤池值相同, 不算改过; A 是煤池里没有的, 算.
         " 低硫": {"fob": 2200, "frt": 60, "props": {"S": 0.6, "A": 9.5, "V": null}},
-        "高硫": {"fob": 1700}
+        "高硫": {"fob": 1700, "frt": 0}
     }});
     let batch = archive(&message(arguments), &context()).unwrap();
     let low = batch.items.iter().find(|item| item.name == "低硫").unwrap();
-    assert_eq!((low.fob, low.frt), (2200.0, 60.0));
+    assert_eq!((low.fob, low.frt), (2200.0, Some(60.0)));
     assert_eq!(
         Value::Object(low.props.clone()),
         json!({"S": 0.6, "A": 9.5})
@@ -449,7 +464,7 @@ fn test_archive_items_carry_pool_names_tags_and_real_changes() {
     assert_eq!((&low.form, &low.region, &low.county), (&None, &None, &None));
 
     let high = batch.items.iter().find(|item| item.name == "高硫").unwrap();
-    assert_eq!((high.fob, high.frt), (1700.0, 0.0));
+    assert_eq!((high.fob, high.frt), (1700.0, Some(0.0)));
     assert_eq!(Value::Object(high.props.clone()), json!({"S": 2.4}));
     assert!(high.changed.is_empty());
     assert_eq!(batch.items.len(), 2);
@@ -467,10 +482,10 @@ fn test_archive_only_for_answered_quote_blend_calls() {
     assert!(archive(&notification, &context).is_none());
     // 没求解的 (煤名对不上、合同写错、只有一种煤) 不存档.
     for arguments in [
-        json!({"quotes": {"低硫": {"fob": 2200}, "没有这煤": {"fob": 1700}}}),
-        json!({"quotes": {"低硫": {"fob": 2200}, "停产": {"fob": 1700}}}),
-        json!({"quotes": {"低硫": {"fob": 2200}}}),
-        json!({"quotes": {"低硫": {"fob": 2200}, "高硫": {"fob": 1700}}, "specs": {"X": {"max": 1}}}),
+        json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "没有这煤": {"fob": 1700, "frt": 0}}}),
+        json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "停产": {"fob": 1700, "frt": 0}}}),
+        json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}}}),
+        json!({"quotes": {"低硫": {"fob": 2200, "frt": 0}, "高硫": {"fob": 1700, "frt": 0}}, "specs": {"X": {"max": 1}}}),
     ] {
         assert!(
             archive(&message(arguments.clone()), &context).is_none(),

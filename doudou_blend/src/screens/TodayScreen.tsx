@@ -27,6 +27,7 @@ import {
   LatestRequestTracker,
   type SolveSnapshot,
 } from "../domain/solveSession";
+import { freshAssayCoals } from "../assays";
 import { loadMaster } from "../master_loader";
 import { getPenaltyTemplate } from "../penaltyStorage";
 import { listen, USER_STORAGE_EVENTS, type AppEvent } from "../events";
@@ -92,8 +93,8 @@ function buildOrderText(
     // hasCostAdjustments, 不要自己拼 |net-cif|>eps —— 见 CostCard.tsx 同款注释:
     // 买入折扣与卖出扣款刚好抵消时 net===cif, 但两笔调整确实各自发生过.
     const priceLine = hasCostAdjustments(cost)
-      ? `实际成本 ${netPerTon.toFixed(2)} 元/吨 (到厂价 ${cost.cif_per_ton.toFixed(2)})`
-      : `到厂价 ${cost.cif_per_ton.toFixed(2)} 元/吨`;
+      ? `调整后估算成本 ${netPerTon.toFixed(2)} 元/吨 (出厂估价 ${cost.cif_per_ton.toFixed(2)}，不含运费)`
+      : `出厂估价 ${cost.cif_per_ton.toFixed(2)} 元/吨（不含运费）`;
     lines.push(`${priceLine} | 数值界内 ${passing}/${total} | 质量 ${quality}`);
   }
   if (contractChecks.some((check) => check.indicator === "petro" && check.method === "Unavailable")) {
@@ -237,7 +238,10 @@ export function TodayScreen({ onNavigate }: { onNavigate: (tab: TabId) => void }
       const [master, backend] = await Promise.all([loadMaster(), getBackend()]);
       if (!tracker.isCurrent(requestId)) return;
 
-      const pool = resolveCoalPool(master.coals, userCoals, prefs);
+      const enabled = resolveCoalPool(master.coals, userCoals, prefs)
+        .filter(coal => coal.effectiveEnabled && coal.readiness === "ready");
+      const pool = await freshAssayCoals(enabled, prefs);
+      if (!tracker.isCurrent(requestId)) return;
       // 采购扣款模板只存本机 localStorage, 不跨设备同步 (见 penaltyStorage.ts);
       // 换设备后煤的保证值同步了但模板没有, 会悄悄漏算扣款, 必须提示用户.
       //
@@ -600,6 +604,7 @@ export function TodayScreen({ onNavigate }: { onNavigate: (tab: TabId) => void }
       <div className="today-dashboard">
       <div className="today-cost">
         <CostCard
+          estimated
           cost={cost}
           orphanedGuarantees={snapshot.orphanedGuarantees ?? []}
           benchmarksStale={snapshot.benchmarksStale}
